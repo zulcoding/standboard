@@ -18,7 +18,23 @@ import type {
   TeamMember,
 } from '../types/standup';
 
+export const DEFAULT_LIVE_MODEL = 'gemini-3.8-live';
+export const LIVE_TRANSCRIBE_MODEL = 'gemini-3.5-transcribe-live';
+
+/**
+ * Live interview model, overridable via GEMINI_LIVE_MODEL (e.g.
+ * gemini-4-live preview). Explicit env only — no silent runtime fallback,
+ * so a misconfiguration surfaces instead of hiding behind another model.
+ */
+export function resolveLiveModel(
+  env: Record<string, string | undefined> = process.env
+): string {
+  return env.GEMINI_LIVE_MODEL?.trim() || DEFAULT_LIVE_MODEL;
+}
+
 export interface LiveSessionLike {
+  /** Model the upstream session actually connected with, when known. */
+  model?: string;
   sendRealtimeInput: (input: {
     audio?: { data: string; mimeType: string };
     text?: string;
@@ -351,8 +367,9 @@ export function createGeminiService(options: {
         language
       );
 
+      const model = resolveLiveModel();
       const session = await ai.live.connect({
-        model: 'gemini-3.8-live',
+        model,
         config: {
           responseModalities: [Modality.AUDIO],
           speechConfig: {
@@ -394,13 +411,17 @@ export function createGeminiService(options: {
         },
       });
 
-      return session as LiveSessionLike;
+      return {
+        model,
+        sendRealtimeInput: (input) => session.sendRealtimeInput(input),
+        close: () => session.close(),
+      };
     },
 
     async connectLiveTranscribe({ callbacks }) {
       const ai = createLiveClient();
       const session = await ai.live.connect({
-        model: 'gemini-3.5-transcribe-live',
+        model: LIVE_TRANSCRIBE_MODEL,
         config: {
           responseModalities: [Modality.TEXT],
           inputAudioTranscription: {
@@ -432,8 +453,15 @@ export function createGeminiService(options: {
         },
       });
 
-      if (!observeTranscription) return session as LiveSessionLike;
+      if (!observeTranscription) {
+        return {
+          model: LIVE_TRANSCRIBE_MODEL,
+          sendRealtimeInput: (input) => session.sendRealtimeInput(input),
+          close: () => session.close(),
+        };
+      }
       return {
+        model: LIVE_TRANSCRIBE_MODEL,
         sendRealtimeInput(input) {
           session.sendRealtimeInput(input);
           if (input.audio) observe('sdk_audio');
