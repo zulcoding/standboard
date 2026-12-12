@@ -38,6 +38,12 @@ import {
   Pcm24kPlayer,
 } from '../utils/audioPcm';
 import {
+  flushTranscriptionBeforeClose,
+  formatInterviewTranscript,
+  liveTranscriptReducer,
+  type LiveTranscriptTurn,
+} from '../utils/liveTranscriptReducer';
+import {
   connectLiveInterviewSocket,
   connectLiveTranscribeSocket,
   workspaceApi,
@@ -192,9 +198,7 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
     'idle' | 'connecting' | 'live' | 'error'
   >('idle');
   const [interviewError, setInterviewError] = useState<string | null>(null);
-  const [interviewTurns, setInterviewTurns] = useState<
-    Array<{ id: string; speaker: 'You' | 'StandBoard AI'; text: string }>
-  >([]);
+  const [interviewTurns, setInterviewTurns] = useState<LiveTranscriptTurn[]>([]);
 
   const interviewWsRef = useRef<LiveInterviewEdenSocket | null>(null);
   const interviewAudioCtxRef = useRef<AudioContext | null>(null);
@@ -215,6 +219,7 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
   const [interimTranscript, setInterimTranscript] = useState('');
   const [finalTranscript, setFinalTranscript] = useState('');
 
+  const transcribeFinalWaiterRef = useRef<(() => void) | null>(null);
   const transcribeWsRef = useRef<LiveTranscribeEdenSocket | null>(null);
   const transcribeAudioCtxRef = useRef<AudioContext | null>(null);
   const transcribeStreamRef = useRef<MediaStream | null>(null);
@@ -266,6 +271,8 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
   const cleanupTranscribeResources = () => {
     transcriptionGeneration.current += 1;
     transcribeActiveRef.current = false;
+    transcribeFinalWaiterRef.current?.();
+    transcribeFinalWaiterRef.current = null;
     try {
       transcribeWsRef.current?.close();
     } catch {
@@ -286,10 +293,49 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
     transcribeAudioCtxRef.current = null;
   };
 
-  const stopLiveTranscription = () => {
-    cleanupTranscribeResources();
-    setTranscribeStatus('idle');
-    setInterimTranscript('');
+  const stopLiveTranscription = async () => {
+    const socket = transcribeWsRef.current;
+    if (!socket || !transcribeActiveRef.current || socket.ws.readyState !== WebSocket.OPEN) {
+      cleanupTranscribeResources();
+      setTranscribeStatus('idle');
+      setInterimTranscript('');
+      return;
+    }
+    // Stop capturing immediately, but keep the socket open briefly so the
+    // upstream can flush the final utterance after audioStreamEnd.
+    transcribeActiveRef.current = false;
+    try {
+      transcribeStreamRef.current?.getTracks().forEach((t) => t.stop());
+    } catch {
+      // ignore
+    }
+    transcribeStreamRef.current = null;
+    try {
+      void transcribeAudioCtxRef.current?.close();
+    } catch {
+      // ignore
+    }
+    transcribeAudioCtxRef.current = null;
+
+    const waitForFinal = new Promise<void>((resolve) => {
+      transcribeFinalWaiterRef.current = resolve;
+    });
+    try {
+      await flushTranscriptionBeforeClose({
+        sendAudioStreamEnd: () => socket.send({ audioStreamEnd: true }),
+        waitForFinal,
+        timeoutMs: 1000,
+      });
+    } finally {
+      // Only tear down if no newer transcription session replaced this one.
+      // finally: a failed flush must never leave the UI stuck 'live' or
+      // leak the final waiter.
+      if (transcribeWsRef.current === socket) {
+        cleanupTranscribeResources();
+        setTranscribeStatus('idle');
+        setInterimTranscript('');
+      }
+    }
   };
 
   useEffect(() => {
@@ -384,20 +430,23 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
             player.enqueue(data.audio);
           } else if (data.type === 'interrupted') {
             player.interrupt();
+            setInterviewTurns((prev) =>
+              liveTranscriptReducer(prev, { type: 'interrupted' })
+            );
           } else if (data.type === 'inputTranscript' && data.text) {
-            setInterviewTurns((prev) => [
-              ...prev,
-              { id: `u-${Date.now()}-${Math.random()}`, speaker: 'You', text: data.text! },
-            ]);
+            const text = data.text;
+            setInterviewTurns((prev) =>
+              liveTranscriptReducer(prev, { type: 'inputTranscript', text })
+            );
           } else if (data.type === 'outputTranscript' && data.text) {
-            setInterviewTurns((prev) => [
-              ...prev,
-              {
-                id: `a-${Date.now()}-${Math.random()}`,
-                speaker: 'StandBoard AI',
-                text: data.text!,
-              },
-            ]);
+            const text = data.text;
+            setInterviewTurns((prev) =>
+              liveTranscriptReducer(prev, { type: 'outputTranscript', text })
+            );
+          } else if (data.type === 'turnComplete') {
+            setInterviewTurns((prev) =>
+              liveTranscriptReducer(prev, { type: 'turnComplete' })
+            );
           } else if (data.type === 'error') {
             hadServerError = true;
             setInterviewError(data.error || 'Voice interview connection error.');
@@ -452,14 +501,9 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
   };
 
   const saveInterviewToRoom = async () => {
-    const userSummary = interviewTurns
-      .filter((t) => t.speaker === 'You')
-      .map((t) => t.text)
-      .join(' ')
-      .trim();
-    const combined =
-      userSummary ||
-      interviewTurns.map((t) => `${t.speaker}: ${t.text}`).join(' ').trim();
+    // Keep AI questions paired with user answers; filtering to user-only
+    // turns loses the context short answers refer to.
+    const combined = formatInterviewTranscript(interviewTurns);
     if (!combined || !activeMember) return;
     await onPostMessage({
       speakerId: activeMember.id,
@@ -531,6 +575,8 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
               prev ? `${prev} ${data.text}`.trim() : data.text!
             );
             setInterimTranscript('');
+            transcribeFinalWaiterRef.current?.();
+            transcribeFinalWaiterRef.current = null;
           } else if (data.type === 'error') {
             hadServerError = true;
             setTranscribeError(data.error || 'Live transcription error.');
