@@ -13,7 +13,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "bun test src/utils/standupLogic.test.ts src/server/app.test.ts src/server/geminiService.wire.test.ts && node --test tests/qa/synthetic-speech.test.mjs tests/qa/synthetic-transcript-match.test.mjs tests/qa/copilot-transcript-judge.test.mjs"
+    "test": "bun test src/utils/standupLogic.test.ts src/utils/liveTranscriptReducer.test.ts src/server/app.test.ts src/server/geminiService.wire.test.ts && node --test tests/qa/synthetic-speech.test.mjs tests/qa/synthetic-transcript-match.test.mjs tests/qa/copilot-transcript-judge.test.mjs"
   },
   "dependencies": {
     "@elysia/eden": "2.0.0-rc.1",

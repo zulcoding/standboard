@@ -1,0 +1,121 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  flushTranscriptionBeforeClose,
+  formatInterviewTranscript,
+  liveTranscriptReducer,
+  type LiveTranscriptEvent,
+  type LiveTranscriptTurn,
+} from './liveTranscriptReducer';
+
+function run(events: LiveTranscriptEvent[]): LiveTranscriptTurn[] {
+  return events.reduce(liveTranscriptReducer, [] as LiveTranscriptTurn[]);
+}
+
+test('5 input chunks + turnComplete merge into exactly 1 user turn', () => {
+  const turns = run([
+    { type: 'inputTranscript', text: 'Halo, ' },
+    { type: 'inputTranscript', text: 'kemarin ' },
+    { type: 'inputTranscript', text: 'saya ' },
+    { type: 'inputTranscript', text: 'selesai ' },
+    { type: 'inputTranscript', text: 'migrasi.' },
+    { type: 'turnComplete' },
+  ]);
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].speaker, 'You');
+  assert.equal(turns[0].text, 'Halo, kemarin saya selesai migrasi.');
+  assert.equal(turns[0].complete, true);
+});
+
+test('interrupted closes the AI turn flagged, user text starts a new turn', () => {
+  const turns = run([
+    { type: 'outputTranscript', text: 'Masih ada ' },
+    { type: 'outputTranscript', text: 'blocker ' },
+    { type: 'outputTranscript', text: 'di auth?' },
+    { type: 'interrupted' },
+    { type: 'inputTranscript', text: 'Iya, masih 401.' },
+    { type: 'turnComplete' },
+  ]);
+  assert.equal(turns.length, 2);
+  assert.equal(turns[0].speaker, 'StandBoard AI');
+  assert.equal(turns[0].text, 'Masih ada blocker di auth?');
+  assert.equal(turns[0].interrupted, true);
+  assert.equal(turns[0].complete, true);
+  assert.equal(turns[1].speaker, 'You');
+  assert.equal(turns[1].text, 'Iya, masih 401.');
+  assert.equal(turns[1].interrupted, undefined);
+});
+
+test('speaker switch closes the previous turn without turnComplete', () => {
+  const turns = run([
+    { type: 'outputTranscript', text: 'Apa rencanamu hari ini?' },
+    { type: 'inputTranscript', text: 'Review PR.' },
+    { type: 'outputTranscript', text: 'Ada blocker?' },
+  ]);
+  assert.deepEqual(
+    turns.map((t) => [t.speaker, t.complete]),
+    [
+      ['StandBoard AI', true],
+      ['You', true],
+      ['StandBoard AI', false],
+    ]
+  );
+});
+
+test('saved transcript keeps the AI question paired with the user answer', () => {
+  const turns = run([
+    { type: 'outputTranscript', text: 'Masih ada blocker di auth?' },
+    { type: 'turnComplete' },
+    { type: 'inputTranscript', text: 'Iya, masih 401' },
+    { type: 'turnComplete' },
+  ]);
+  assert.equal(
+    formatInterviewTranscript(turns),
+    'StandBoard AI: Masih ada blocker di auth?\nYou: Iya, masih 401'
+  );
+});
+
+test('empty chunks and stray turnComplete/interrupted are no-ops', () => {
+  assert.deepEqual(run([{ type: 'turnComplete' }, { type: 'interrupted' }]), []);
+  const turns = run([
+    { type: 'inputTranscript', text: '' },
+    { type: 'inputTranscript', text: 'Halo' },
+    { type: 'interrupted' },
+  ]);
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].complete, false);
+});
+
+test('stop flush sends audioStreamEnd before close and captures a fast final', async () => {
+  const sent: string[] = [];
+  let resolveFinal!: () => void;
+  const waitForFinal = new Promise<void>((resolve) => {
+    resolveFinal = resolve;
+  });
+  const flush = flushTranscriptionBeforeClose({
+    sendAudioStreamEnd: () => sent.push('audioStreamEnd'),
+    waitForFinal,
+    timeoutMs: 1000,
+  });
+  assert.deepEqual(sent, ['audioStreamEnd']);
+  resolveFinal();
+  assert.equal(await flush, 'final');
+});
+
+test('stop flush never hangs past the timeout and handles no socket', async () => {
+  const started = Date.now();
+  const result = await flushTranscriptionBeforeClose({
+    sendAudioStreamEnd: () => {},
+    waitForFinal: new Promise<void>(() => {}),
+    timeoutMs: 50,
+  });
+  assert.equal(result, 'timeout');
+  assert.ok(Date.now() - started < 1000);
+  assert.equal(
+    await flushTranscriptionBeforeClose({
+      sendAudioStreamEnd: null,
+      waitForFinal: null,
+    }),
+    'unavailable'
+  );
+});
