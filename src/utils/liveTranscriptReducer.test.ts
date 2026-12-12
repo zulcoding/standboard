@@ -119,3 +119,26 @@ test('stop flush never hangs past the timeout and handles no socket', async () =
     'unavailable'
   );
 });
+
+test('saved transcript drops whitespace-only turns, keeps turns ending in a colon', () => {
+  const turns: LiveTranscriptTurn[] = [
+    { id: 'turn-1', speaker: 'StandBoard AI', text: 'Agenda hari ini:', complete: true },
+    { id: 'turn-2', speaker: 'You', text: '   ', complete: true },
+    { id: 'turn-3', speaker: 'You', text: 'Review PR.', complete: true },
+  ];
+  assert.equal(
+    formatInterviewTranscript(turns),
+    'StandBoard AI: Agenda hari ini:\nYou: Review PR.'
+  );
+});
+
+test('stop flush resolves unavailable instead of rejecting when send throws', async () => {
+  const result = await flushTranscriptionBeforeClose({
+    sendAudioStreamEnd: () => {
+      throw new Error('socket closed');
+    },
+    waitForFinal: new Promise<void>(() => {}),
+    timeoutMs: 50,
+  });
+  assert.equal(result, 'unavailable');
+});

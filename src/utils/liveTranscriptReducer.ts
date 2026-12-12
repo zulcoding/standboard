@@ -78,10 +78,9 @@ export function formatInterviewTranscript(
   turns: LiveTranscriptTurn[]
 ): string {
   return turns
+    .filter((turn) => turn.text.trim().length > 0)
     .map((turn) => `${turn.speaker}: ${turn.text.trim()}`)
-    .filter((line) => !line.endsWith(':'))
-    .join('\n')
-    .trim();
+    .join('\n');
 }
 
 /**
@@ -98,7 +97,13 @@ export async function flushTranscriptionBeforeClose(options: {
 }): Promise<'final' | 'timeout' | 'unavailable'> {
   const { sendAudioStreamEnd, waitForFinal } = options;
   if (!sendAudioStreamEnd) return 'unavailable';
-  sendAudioStreamEnd();
+  try {
+    sendAudioStreamEnd();
+  } catch {
+    // Socket died between the caller's readyState check and send; the
+    // caller still tears down via its finally block.
+    return 'unavailable';
+  }
   if (!waitForFinal) return 'timeout';
   const timeoutMs = options.timeoutMs ?? 1000;
   let timer: ReturnType<typeof setTimeout> | undefined;

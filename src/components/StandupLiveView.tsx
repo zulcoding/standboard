@@ -320,16 +320,21 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
     const waitForFinal = new Promise<void>((resolve) => {
       transcribeFinalWaiterRef.current = resolve;
     });
-    await flushTranscriptionBeforeClose({
-      sendAudioStreamEnd: () => socket.send({ audioStreamEnd: true }),
-      waitForFinal,
-      timeoutMs: 1000,
-    });
-    // Only tear down if no newer transcription session replaced this one.
-    if (transcribeWsRef.current === socket) {
-      cleanupTranscribeResources();
-      setTranscribeStatus('idle');
-      setInterimTranscript('');
+    try {
+      await flushTranscriptionBeforeClose({
+        sendAudioStreamEnd: () => socket.send({ audioStreamEnd: true }),
+        waitForFinal,
+        timeoutMs: 1000,
+      });
+    } finally {
+      // Only tear down if no newer transcription session replaced this one.
+      // finally: a failed flush must never leave the UI stuck 'live' or
+      // leak the final waiter.
+      if (transcribeWsRef.current === socket) {
+        cleanupTranscribeResources();
+        setTranscribeStatus('idle');
+        setInterimTranscript('');
+      }
     }
   };
 
