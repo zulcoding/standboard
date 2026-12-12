@@ -7,7 +7,13 @@ import {
   createFileWorkspaceStore,
   createMemoryWorkspaceStore,
 } from './store';
-import type { GeminiService, LiveSessionLike } from './geminiService';
+import {
+  createGeminiService,
+  resolveLiveModel,
+  type GeminiService,
+  type LiveInterviewCallbacks,
+  type LiveSessionLike,
+} from './geminiService';
 import type { WsAuthVerifier } from './wsAuth';
 import { createSeedWorkspace } from '../data/seedWorkspace';
 import { createStandBoardEdenClient } from '../services/workspaceApi';
@@ -651,6 +657,145 @@ describe('WebSocket authentication & mock-Gemini disconnect lifecycle (/ws/live-
       }
     });
   }
+});
+
+describe('Live interview upstream-close lifecycle & GEMINI_LIVE_MODEL env', () => {
+  test('upstream closing first tears down the slot; late audio is dropped, activeCount returns to 0', async () => {
+    let callbacks: LiveInterviewCallbacks | null = null;
+    let upstreamClosed = false;
+    let sendCallsAfterClose = 0;
+    let closeCalls = 0;
+    const app = createStandBoardApp({
+      store: createMemoryWorkspaceStore(),
+      gemini: createStubGeminiService({
+        connectLiveInterview: async ({ callbacks: cb }) => {
+          callbacks = cb;
+          return {
+            model: 'gemini-4-live',
+            sendRealtimeInput: () => {
+              if (upstreamClosed) sendCallsAfterClose += 1;
+            },
+            close: () => {
+              closeCalls += 1;
+            },
+          };
+        },
+      }),
+      verifyWsAuth: createTokenAuthVerifier('valid-firebase-jwt'),
+    });
+    const server = app.listen({ port: 0, hostname: '127.0.0.1' });
+    const port = server.server?.port!;
+    const tracker = getLiveSessionTracker(app)!;
+    try {
+      const frames: Array<{ type?: string; model?: string }> = [];
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${port}/ws/live-interview?token=valid-firebase-jwt&memberName=Marcus`
+      );
+      ws.onmessage = (e) => frames.push(JSON.parse(String(e.data)));
+      await waitForCondition(() => frames.some((f) => f.type === 'ready'));
+      // Ready reports the model the session actually connected with.
+      expect(frames.find((f) => f.type === 'ready')?.model).toBe('gemini-4-live');
+      expect(tracker.activeCount()).toBe(1);
+
+      upstreamClosed = true;
+      callbacks!.onClose();
+      await waitForCondition(() => frames.some((f) => f.type === 'closed'));
+      expect(tracker.activeCount()).toBe(0);
+      expect(closeCalls).toBe(1);
+
+      // Late audio frame after upstream close: dropped, no unhandled error.
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ audio: 'AQID' }));
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      expect(sendCallsAfterClose).toBe(0);
+      expect(tracker.activeCount()).toBe(0);
+      ws.close();
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test('sendRealtimeInput throwing is caught and reported, session stays tracked', async () => {
+    const app = createStandBoardApp({
+      store: createMemoryWorkspaceStore(),
+      gemini: createStubGeminiService({
+        connectLiveInterview: async () => ({
+          sendRealtimeInput: () => {
+            throw new Error('upstream already closed');
+          },
+          close: () => {},
+        }),
+      }),
+      verifyWsAuth: createTokenAuthVerifier('valid-firebase-jwt'),
+    });
+    const server = app.listen({ port: 0, hostname: '127.0.0.1' });
+    const port = server.server?.port!;
+    const tracker = getLiveSessionTracker(app)!;
+    try {
+      const frames: Array<{ type?: string; error?: string }> = [];
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${port}/ws/live-interview?token=valid-firebase-jwt&memberName=Marcus`
+      );
+      ws.onmessage = (e) => frames.push(JSON.parse(String(e.data)));
+      await waitForCondition(() => frames.some((f) => f.type === 'ready'));
+      ws.send(JSON.stringify({ audio: 'AQID' }));
+      await waitForCondition(() => frames.some((f) => f.type === 'error'));
+      expect(frames.find((f) => f.type === 'error')?.error).toBe(
+        'Could not forward live interview input.'
+      );
+      expect(tracker.activeCount()).toBe(1);
+      ws.close();
+      await waitForCondition(() => tracker.activeCount() === 0);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test('GEMINI_LIVE_MODEL env drives ai.live.connect model and resolved session model', async () => {
+    expect(resolveLiveModel({})).toBe('gemini-3.8-live');
+    expect(resolveLiveModel({ GEMINI_LIVE_MODEL: '  ' })).toBe('gemini-3.8-live');
+    expect(resolveLiveModel({ GEMINI_LIVE_MODEL: 'gemini-4-live' })).toBe(
+      'gemini-4-live'
+    );
+
+    const previous = process.env.GEMINI_LIVE_MODEL;
+    process.env.GEMINI_LIVE_MODEL = 'gemini-4-live';
+    try {
+      const captured: { params: { model?: string } | null } = { params: null };
+      const service = createGeminiService({
+        createLiveClient: () =>
+          ({
+            live: {
+              connect: async (params: { model?: string }) => {
+                captured.params = params;
+                return { sendRealtimeInput: () => {}, close: () => {} };
+              },
+            },
+          }) as never,
+      });
+      const session = await service.connectLiveInterview({
+        memberName: 'Marcus',
+        divisionName: 'Engineering',
+        voiceName: 'Zephyr',
+        language: 'en',
+        callbacks: {
+          onAudio: () => {},
+          onInputTranscript: () => {},
+          onOutputTranscript: () => {},
+          onInterrupted: () => {},
+          onTurnComplete: () => {},
+          onError: () => {},
+          onClose: () => {},
+        },
+      });
+      expect(captured.params?.model).toBe('gemini-4-live');
+      expect(session.model).toBe('gemini-4-live');
+    } finally {
+      if (previous === undefined) delete process.env.GEMINI_LIVE_MODEL;
+      else process.env.GEMINI_LIVE_MODEL = previous;
+    }
+  });
 });
 
 describe('RFC #8: Live Board isolation, atomic store failure protection, and AI owner confirmation', () => {
