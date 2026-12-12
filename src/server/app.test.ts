@@ -752,6 +752,44 @@ describe('Live interview upstream-close lifecycle & GEMINI_LIVE_MODEL env', () =
     }
   });
 
+  test('live-transcribe sendRealtimeInput throwing is caught and reported, session stays tracked', async () => {
+    const app = createStandBoardApp({
+      store: createMemoryWorkspaceStore(),
+      gemini: createStubGeminiService({
+        connectLiveTranscribe: async () => ({
+          sendRealtimeInput: () => {
+            throw new Error('upstream already closed');
+          },
+          close: () => {},
+        }),
+      }),
+      verifyWsAuth: createTokenAuthVerifier('valid-firebase-jwt'),
+    });
+    const server = app.listen({ port: 0, hostname: '127.0.0.1' });
+    const port = server.server?.port!;
+    const tracker = getLiveSessionTracker(app)!;
+    try {
+      const frames: Array<{ type?: string; error?: string }> = [];
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${port}/ws/live-transcribe?token=valid-firebase-jwt`
+      );
+      ws.onmessage = (e) => frames.push(JSON.parse(String(e.data)));
+      await waitForCondition(() => frames.some((f) => f.type === 'ready'));
+      // Audio chunk and the PR1 audioStreamEnd flush both hit the throwing
+      // upstream; each must surface an error frame, never an uncaught throw.
+      ws.send(JSON.stringify({ audio: 'AQID' }));
+      await waitForCondition(() => frames.some((f) => f.type === 'error'));
+      expect(frames.find((f) => f.type === 'error')?.error).toBe(
+        'Could not forward live transcription input.'
+      );
+      expect(tracker.activeCount()).toBe(1);
+      ws.close();
+      await waitForCondition(() => tracker.activeCount() === 0);
+    } finally {
+      server.stop(true);
+    }
+  });
+
   test('GEMINI_LIVE_MODEL env drives ai.live.connect model and resolved session model', async () => {
     expect(resolveLiveModel({})).toBe('gemini-3.8-live');
     expect(resolveLiveModel({ GEMINI_LIVE_MODEL: '  ' })).toBe('gemini-3.8-live');
