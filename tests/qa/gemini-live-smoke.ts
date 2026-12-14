@@ -98,6 +98,7 @@ const app = createStandBoardApp({
 app.listen({ port: 0, hostname: '127.0.0.1' });
 const server = app.server;
 if (!server) throw new Error('QA loopback server did not start.');
+const port = server.port;
 const sockets = new Set<WebSocket>();
 
 async function session(kind: Scenario) {
@@ -110,14 +111,14 @@ async function session(kind: Scenario) {
   const params = new URLSearchParams({
     token, memberName: 'QA Member', divisionName: 'QA Team', voice: 'Zephyr', language: 'en',
   });
-  const ws = new WebSocket('ws://127.0.0.1:' + server.port + '/ws/' + path + '?' + params);
+  const ws = new WebSocket('ws://127.0.0.1:' + port + '/ws/' + path + '?' + params);
   sockets.add(ws);
   let ready = false, audio = false, turnDone = false;
   let finalText = '', overflow = false, compareStarted = false;
   let eofAt: number | null = null, firstFinalAt: number | null = null, lastFinalAt: number | null = null;
   let judgeAt: number | null = null, finalsBeforeEof = 0;
   const judgeAbort = new AbortController();
-  const compare = live ? liveJudge : createCopilotJudge({}, (_config, { locale, sample }) => {
+  const compare = live ? liveJudge : createCopilotJudge({}, async (_config, { locale, sample }) => {
     mockJudgeSamples.push(sample);
     return JSON.stringify({
       verdict: scoreSyntheticTranscript(sample, locale).accepted ? COMPARISON.MATCH : COMPARISON.MISMATCH,
