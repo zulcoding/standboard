@@ -8,6 +8,8 @@ import type {
   VelocityWeekPoint,
 } from '../types/standup';
 
+export const LIVE_ROOM_MESSAGE_MAX_LENGTH = 1500;
+
 const DAY_NAMES_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const MONTH_NAMES_SHORT = [
   'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',

@@ -65,7 +65,7 @@ export function liveTranscriptReducer(
   return [
     ...closed,
     {
-      id: `turn-${closed.length + 1}`,
+      id: `turn-${last ? Number(last.id.slice('turn-'.length)) + 1 : 1}`,
       speaker,
       text,
       complete: false,
@@ -81,6 +81,26 @@ export function formatInterviewTranscript(
     .filter((turn) => turn.text.trim().length > 0)
     .map((turn) => `${turn.speaker}: ${turn.text.trim()}`)
     .join('\n');
+}
+
+/** Remove only posted content, including when the last turn grew during the post. */
+export function consumeInterviewSnapshot(
+  turns: LiveTranscriptTurn[],
+  submitted: LiveTranscriptTurn[]
+): LiveTranscriptTurn[] {
+  if (!submitted.length) return turns;
+  const lastIndex = submitted.length - 1;
+  if (!submitted.every((turn, index) => {
+    const current = turns[index];
+    return current?.id === turn.id && (index === lastIndex
+      ? current.text.startsWith(turn.text)
+      : current.text === turn.text);
+  })) return turns;
+
+  const last = turns[lastIndex];
+  const tail = last.text.slice(submitted[lastIndex].text.length);
+  const remaining = turns.slice(submitted.length);
+  return tail ? [{ ...last, text: tail }, ...remaining] : remaining;
 }
 
 export async function flushTranscriptionBeforeClose(options: {

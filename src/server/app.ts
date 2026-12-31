@@ -6,6 +6,7 @@ import {
   getDefaultLiveSessionId,
   isValidIsoDate,
   isValidMeetUrl,
+  LIVE_ROOM_MESSAGE_MAX_LENGTH,
   normalizeInterviewLanguage,
   resolveExtractedDraftOwner,
   selectPublishableLiveDrafts,
@@ -978,10 +979,14 @@ export function createStandBoardApp(partialDeps?: Partial<StandBoardServerDeps>)
               return { error: 'Invalid division.' };
             }
 
-            const text = cleanString(body.text, 1500);
+            const text = body.text.trim();
             if (!text) {
               set.status = 400;
               return { error: 'Message text is required.' };
+            }
+            if (text.length > LIVE_ROOM_MESSAGE_MAX_LENGTH) {
+              set.status = 400;
+              return { error: `Room messages are limited to ${LIVE_ROOM_MESSAGE_MAX_LENGTH.toLocaleString('en-US')} characters. Shorten or split your message and try again.` };
             }
 
             const role =

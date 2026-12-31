@@ -98,7 +98,13 @@ test('live message and draft are scoped to their session, published once, and re
   assert.equal(await session.locator('option:checked').textContent(), name);
   const createdSession = await session.inputValue();
   assert.notEqual(original, createdSession);
-  await p.getByLabel('Send standup room message').fill(message);
+  const composer = p.getByLabel('Send standup room message');
+  const oversizedMessage = 'X'.repeat(1500) + '!';
+  await composer.fill(oversizedMessage);
+  await button(p, 'Send message').click();
+  await p.getByRole('alert').filter({ hasText: /1,500 characters.*shorten or split/i }).waitFor();
+  assert.equal(await composer.inputValue(), oversizedMessage);
+  await composer.fill(message);
   await button(p, 'Send message').click();
   await mainText(p, message).waitFor();
   await button(p, 'Add Manual Draft').click();
@@ -150,6 +156,110 @@ test('mobile navigation works and recovery state can retry into the workspace', 
   await menu.getByRole('button', { name: /^Tasks$/ }).click();
   await title(p, 'Tasks').waitFor();
 }, { width: 390, height: 844 }));
+
+async function mockLiveVoice(p, endpoint) {
+  await p.addInitScript(() => {
+    navigator.mediaDevices.getUserMedia = async () => new AudioContext().createMediaStreamDestination().stream;
+  });
+  let socket;
+  await p.routeWebSocket(`**/ws/${endpoint}*`, ws => {
+    socket = ws;
+    ws.send(JSON.stringify({ type: 'ready' }));
+  });
+  return (type, text) => socket.send(JSON.stringify({ type, text }));
+}
+
+for (const mode of ['interview', 'dictation']) {
+  test(`${mode} keeps its oversized transcript visible and does not post it`, async () => usePage(async p => {
+    const interview = mode === 'interview';
+    const emit = await mockLiveVoice(p, interview ? 'live-interview' : 'live-transcribe');
+    const question = 'What went well? ' + 'Q'.repeat(468);
+    const marker = ` ${mode} tail marker`;
+    // Interview: the 1,107-character answer fits alone; with the question and
+    // speaker labels the formatted snapshot is 1,612 characters.
+    const transcript = 'A'.repeat((interview ? 1107 : 1501) - marker.length) + marker;
+    let posts = 0;
+    await p.route('**/api/live/messages', route => {
+      posts++;
+      return route.continue();
+    });
+    await start(p);
+    await nav(p, /^Standup Live/, 'Standup Live');
+    await button(p, interview ? 'Start AI Voice Interview' : 'Live Dictation').click();
+    await button(p, interview ? 'End Voice Interview' : 'Stop Dictation').waitFor();
+    if (interview) {
+      emit('outputTranscript', question);
+      await mainText(p, question).waitFor();
+    }
+    emit(interview ? 'inputTranscript' : 'final', transcript);
+    await mainText(p, transcript).waitFor();
+    await button(p, interview ? 'Send Interview to Room Transcript' : 'Post to Room').click();
+    await p.getByRole('alert').filter({ hasText: /1,500 characters/ }).waitFor();
+    await mainText(p, transcript).waitFor();
+    if (interview) await mainText(p, question).waitFor();
+    assert.equal(posts, 0);
+  }));
+}
+
+test('interview retries a failed post and consumes only the submitted text on success', async () => usePage(async p => {
+  const emit = await mockLiveVoice(p, 'live-interview');
+  const question = 'Synthetic interview question?';
+  const answer = 'Synthetic interview answer';
+  const extension = 'with a late extension';
+  const followUp = 'Synthetic follow-up question?';
+  const snapshot = `StandBoard AI: ${question}\nYou: ${answer}`;
+  const tail = `You: ${extension}\nStandBoard AI: ${followUp}`;
+  const posts = [];
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  await p.route('**/api/live/messages', async route => {
+    posts.push(route.request().postDataJSON().text);
+    if (posts.length === 1) {
+      await route.fulfill({ status: 503, json: { error: 'Synthetic post failure' } });
+      return;
+    }
+    if (posts.length === 2) await pending;
+    await route.continue();
+  });
+  await start(p);
+  await nav(p, /^Standup Live/, 'Standup Live');
+  await button(p, 'Start AI Voice Interview').click();
+  await button(p, 'End Voice Interview').waitFor();
+  emit('outputTranscript', question);
+  emit('inputTranscript', answer);
+  const post = button(p, 'Send Interview to Room Transcript');
+  try {
+    await post.click();
+    const error = p.getByRole('alert').filter({ hasText: /could not post (?:the )?interview/i });
+    await error.waitFor();
+    await mainText(p, question).waitFor();
+    await mainText(p, answer).waitFor();
+    const requested = p.waitForRequest('**/api/live/messages');
+    await post.evaluate(el => { el.click(); el.click(); });
+    await requested;
+    assert.ok(await button(p, 'Posting...').isDisabled());
+    await error.waitFor({ state: 'hidden' });
+    emit('inputTranscript', ` ${extension}`);
+    emit('outputTranscript', followUp);
+    await mainText(p, `${answer} ${extension}`).waitFor();
+    await mainText(p, followUp).waitFor();
+    release();
+    await mainText(p, snapshot).waitFor();
+    await mainText(p, extension).waitFor();
+    await mainText(p, followUp).waitFor();
+    assert.equal(await mainText(p, question).count(), 0);
+    assert.equal(await mainText(p, `${answer} ${extension}`).count(), 0);
+    const saved = p.waitForResponse('**/api/live/messages');
+    await post.click();
+    await post.waitFor({ state: 'hidden' });
+    assert.deepEqual(posts, [snapshot, snapshot, tail]);
+    const { workspace } = await (await saved).json();
+    const texts = workspace.liveMessages.map(message => message.text);
+    assert.deepEqual(texts.filter(text => text === snapshot || text === tail), [snapshot, tail]);
+  } finally {
+    release();
+  }
+}));
 
 test('dictation retains late finals across a delayed room post and stop drain', async () => usePage(async p => {
   await p.addInitScript(() => {
