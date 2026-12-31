@@ -29,7 +29,9 @@ export const LIVE_TRANSCRIBE_MODEL = 'gemini-3.5-transcribe-live';
 export function resolveLiveModel(
   env: Record<string, string | undefined> = process.env
 ): string {
-  return env.GEMINI_LIVE_MODEL?.trim() || DEFAULT_LIVE_MODEL;
+  const model = env.GEMINI_LIVE_MODEL?.trim();
+  if (model === '') throw new Error('GEMINI_LIVE_MODEL cannot be blank.');
+  return model ?? DEFAULT_LIVE_MODEL;
 }
 
 export interface LiveSessionLike {

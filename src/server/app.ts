@@ -171,6 +171,7 @@ interface WsSessionSlot {
   transcriptionAudioPending?: boolean;
   sendSafe: (payload: Record<string, unknown>) => void;
   closeUpstream: () => void;
+  closeClient: () => void;
 }
 
 export function createStandBoardApp(partialDeps?: Partial<StandBoardServerDeps>) {
@@ -187,10 +188,7 @@ export function createStandBoardApp(partialDeps?: Partial<StandBoardServerDeps>)
   const sessionTracker: LiveSessionTracker = {
     activeCount: () => activeSessions.size,
     closeAll: () => {
-      for (const slot of activeSessions.values()) {
-        slot.closeUpstream();
-      }
-      activeSessions.clear();
+      for (const slot of activeSessions.values()) finishSlot(slot);
     },
   };
 
@@ -198,6 +196,15 @@ export function createStandBoardApp(partialDeps?: Partial<StandBoardServerDeps>)
     slot.closed = true;
     slot.closeUpstream();
     activeSessions.delete(slot.id);
+  }
+
+  function finishSlot(slot: WsSessionSlot) {
+    if (slot.closed) return;
+    slot.sendSafe({ type: 'closed' });
+    cleanupSlot(slot);
+    try {
+      slot.closeClient();
+    } catch {}
   }
 
   const app = new Elysia()
@@ -1725,7 +1732,7 @@ export function createStandBoardApp(partialDeps?: Partial<StandBoardServerDeps>)
         })
     )
 
-    // Elysia 2 Native WebSocket 1: Real-Time AI Standup Voice Interviewer (gemini-3.8-live)
+    // Elysia 2 Native WebSocket 1: Real-Time AI Standup Voice Interviewer
     .ws('/ws/live-interview', {
       query: t.Object({
         memberName: t.Optional(t.String()),
@@ -1767,6 +1774,7 @@ export function createStandBoardApp(partialDeps?: Partial<StandBoardServerDeps>)
           closed: false,
           ready: false,
           upstream: null,
+          closeClient: () => ws.close(),
           sendSafe: (payload) => {
             if (slot.closed) return;
             try {
@@ -1806,17 +1814,7 @@ export function createStandBoardApp(partialDeps?: Partial<StandBoardServerDeps>)
               onInterrupted: () => slot.sendSafe({ type: 'interrupted' }),
               onTurnComplete: () => slot.sendSafe({ type: 'turnComplete' }),
               onError: (error) => slot.sendSafe({ type: 'error', error }),
-              onClose: () => {
-                // Upstream ended first: notify, then fully tear the slot
-                // down so late audio frames cannot hit a closed upstream.
-                slot.sendSafe({ type: 'closed' });
-                cleanupSlot(slot);
-                try {
-                  ws.close();
-                } catch {
-                  // ignore close error
-                }
-              },
+              onClose: () => finishSlot(slot),
             },
           });
 
@@ -1832,10 +1830,8 @@ export function createStandBoardApp(partialDeps?: Partial<StandBoardServerDeps>)
 
           slot.upstream = connected;
           slot.ready = true;
-          slot.sendSafe({
-            type: 'ready',
-            model: connected.model ?? resolveLiveModel(),
-          });
+          const resolvedModel = connected.model ?? resolveLiveModel();
+          slot.sendSafe({ type: 'ready', model: resolvedModel, resolvedModel });
         } catch (err) {
           const msg = extractErrorMessage(
             err,
@@ -1911,6 +1907,7 @@ export function createStandBoardApp(partialDeps?: Partial<StandBoardServerDeps>)
           closed: false,
           ready: false,
           upstream: null,
+          closeClient: () => ws.close(),
           sendSafe: (payload) => {
             if (slot.closed) return;
             try {
@@ -1941,15 +1938,7 @@ export function createStandBoardApp(partialDeps?: Partial<StandBoardServerDeps>)
               onInterim: (text) => slot.sendSafe({ type: 'interim', text }),
               onFinal: (text) => slot.sendSafe({ type: 'final', text }),
               onError: (error) => slot.sendSafe({ type: 'error', error }),
-              onClose: () => {
-                slot.sendSafe({ type: 'closed' });
-                cleanupSlot(slot);
-                try {
-                  ws.close();
-                } catch {
-                  // ignore close error
-                }
-              },
+              onClose: () => finishSlot(slot),
             },
           });
 
