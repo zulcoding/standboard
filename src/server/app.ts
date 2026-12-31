@@ -10,7 +10,6 @@ import {
   normalizeInterviewLanguage,
   resolveExtractedDraftOwner,
   selectPublishableLiveDrafts,
-  validateStandupInput,
 } from '../utils/standupLogic';
 import type {
   DivisionId,
@@ -20,7 +19,6 @@ import type {
   MeetSpaceRecord,
   ReminderConfig,
   ReminderLog,
-  StandupEntry,
   WorkspaceState,
 } from '../types/standup';
 import {
@@ -37,7 +35,14 @@ import {
 } from './geminiService';
 import { createDefaultWsAuthVerifier, type WsAuthVerifier } from './wsAuth';
 import { readWorkspace, WORKSPACE_READ_PATH } from './workspaceRead';
-import { cleanString, DivisionIdSchema } from './requestValues';
+import { cleanString, DivisionIdSchema, formatCurrentTimeShort } from './requestValues';
+import { carryOverStandup, createMember, prepareCarryOver, prepareMemberCreate, prepareStandupCreate, saveStandup } from './standupMemberOperations';
+import {
+  CARRY_OVER_PATH, CARRY_OVER_ROUTE, CarryOverSchema,
+  MEMBERS_PATH, MEMBERS_ROUTE, MemberCreateSchema,
+  STANDUPS_PATH, STANDUPS_ROUTE, StandupCreateSchema,
+  type StandupMemberWriteProxy,
+} from './standupMemberSchemas';
 import { createTask, deleteTask, patchTask, prepareTaskCreate, prepareTaskPatch } from './taskOperations';
 import { TaskCreateSchema, TaskParamsSchema, TaskPatchSchema, type TaskPatchInput } from './taskSchemas';
 
@@ -60,13 +65,6 @@ const ALLOWED_AUDIO_MIMES = new Set([
   'audio/aac',
 ]);
 const ALLOWED_VOICES = new Set(['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr']);
-
-function formatCurrentTimeShort(): string {
-  const now = new Date();
-  const hh = String(now.getHours()).padStart(2, '0');
-  const mm = String(now.getMinutes()).padStart(2, '0');
-  return `${hh}:${mm}`;
-}
 
 function formatElysiaValidationError(err: unknown): string {
   if (typeof err === 'object' && err !== null) {
@@ -138,6 +136,7 @@ export interface StandBoardServerDeps {
   verifyWsAuth: WsAuthVerifier;
   proxyWorkspaceRead?: (request: Request) => Promise<Response>;
   proxyTaskWrite?: (request: Request, body?: TaskPatchInput) => Promise<Response>;
+  proxyStandupMemberWrite?: StandupMemberWriteProxy;
 }
 
 interface WsSessionSlot {
@@ -262,198 +261,26 @@ export function createStandBoardApp(partialDeps?: Partial<StandBoardServerDeps>)
         })
 
         .post(
-          '/standups',
-          {
-            body: t.Object({
-              memberId: t.String(),
-              divisionId: DivisionIdSchema,
-              date: t.String(),
-              plans: t.Array(t.Union([t.String(), t.Object({ text: t.Optional(t.String()) })])),
-              completed: t.Array(
-                t.Union([t.String(), t.Object({ text: t.Optional(t.String()) })])
-              ),
-              blockers: t.Array(
-                t.Union([t.String(), t.Object({ text: t.Optional(t.String()) })])
-              ),
-              mood: t.Optional(t.String()),
-              source: t.Optional(t.String()),
-            }),
-          },
-          ({ body, set }) => {
-            const memberId = cleanString(body.memberId, 80);
-            const divisionId = cleanString(body.divisionId, 40) as DivisionId;
-            const date = cleanString(body.date, 20);
-            const mood = cleanString(body.mood, 20) || 'focused';
-            const source = cleanString(body.source, 20) || 'manual';
-
-            if (!ALLOWED_DIVISIONS.has(divisionId)) {
-              set.status = 400;
-              return { error: 'Invalid division.' };
-            }
-            if (!isValidIsoDate(date)) {
-              set.status = 400;
-              return { error: 'Invalid calendar date (expected valid YYYY-MM-DD).' };
-            }
-
-            const toCleanLines = (arr: Array<string | { text?: string }> | undefined) =>
-              Array.isArray(arr)
-                ? arr
-                    .map((p) =>
-                      cleanString(typeof p === 'string' ? p : p?.text, 400)
-                    )
-                    .filter(Boolean)
-                : [];
-
-            const plansRaw = toCleanLines(body.plans);
-            const completedRaw = toCleanLines(body.completed);
-            const blockersRaw = toCleanLines(body.blockers);
-
-            const check = validateStandupInput({
-              plans: plansRaw,
-              completed: completedRaw,
-              blockers: blockersRaw,
-            });
-            if (!check.valid) {
-              set.status = 400;
-              return { error: check.error || 'Invalid standup payload.' };
-            }
-
-            return store.transact((draft) => {
-              const member = draft.members.find((m) => m.id === memberId);
-              if (!member) {
-                set.status = 404;
-                return { commit: false, value: { error: 'Team member not found.' } };
-              }
-              if (!member.active || member.divisionId !== divisionId) {
-                set.status = 400;
-                return {
-                  commit: false,
-                  value: { error: 'Team member does not belong to this active division.' },
-                };
-              }
-
-              const existingIndex = draft.entries.findIndex(
-                (e) =>
-                  e.memberId === memberId &&
-                  e.divisionId === divisionId &&
-                  e.date === date
-              );
-
-              const allowedMoods = new Set(['focused', 'energized', 'blocked', 'steady']);
-              const allowedSources = new Set([
-                'manual',
-                'ai-interview',
-                'transcript',
-                'import',
-              ]);
-
-              const entry: StandupEntry = {
-                id:
-                  existingIndex >= 0
-                    ? draft.entries[existingIndex].id
-                    : `e-${crypto.randomUUID().slice(0, 8)}`,
-                memberId,
-                divisionId,
-                date,
-                plans: plansRaw.map((text, idx) => ({
-                  id: `pl-${Date.now()}-${idx}`,
-                  text,
-                })),
-                completed: completedRaw.map((text, idx) => ({
-                  id: `cp-${Date.now()}-${idx}`,
-                  text,
-                })),
-                blockers: blockersRaw.map((text, idx) => ({
-                  id: `bl-${Date.now()}-${idx}`,
-                  text,
-                })),
-                mood: (allowedMoods.has(mood) ? mood : 'focused') as StandupEntry['mood'],
-                updatedAt: `${formatCurrentTimeShort()} Local`,
-                source: (allowedSources.has(source)
-                  ? source
-                  : 'manual') as StandupEntry['source'],
-              };
-
-              if (existingIndex >= 0) {
-                draft.entries[existingIndex] = entry;
-              } else {
-                draft.entries.push(entry);
-              }
-
-              return { commit: true, value: { entry, workspace: draft } };
-            });
+          STANDUPS_ROUTE,
+          { body: StandupCreateSchema },
+          ({ request, body, set }) => {
+            const input = prepareStandupCreate(body);
+            if (partialDeps?.proxyStandupMemberWrite) return partialDeps.proxyStandupMemberWrite(request, STANDUPS_PATH, input);
+            const result = saveStandup(store, input);
+            set.status = result.status;
+            return result.body;
           }
         )
 
         .post(
-          '/standups/carry-over',
-          {
-            body: t.Object({
-              taskId: t.String(),
-              date: t.String(),
-            }),
-          },
-          ({ body, set }) => {
-            const taskId = cleanString(body.taskId, 80);
-            const date = cleanString(body.date, 20);
-            if (!isValidIsoDate(date)) {
-              set.status = 400;
-              return { error: 'Invalid calendar date (expected valid YYYY-MM-DD).' };
-            }
-
-            return store.transact((draft) => {
-              const task = draft.tasks.find((tItem) => tItem.id === taskId);
-              if (!task) {
-                set.status = 404;
-                return { commit: false, value: { error: 'Task not found.' } };
-              }
-
-              const existing = draft.entries.find(
-                (e) =>
-                  e.memberId === task.assigneeId &&
-                  e.divisionId === task.divisionId &&
-                  e.date === date
-              );
-
-              if (existing) {
-                const alreadyLinked = existing.plans.some(
-                  (p) =>
-                    p.linkedTaskId === task.id ||
-                    p.text.toLowerCase() === task.title.toLowerCase()
-                );
-                if (!alreadyLinked) {
-                  existing.plans.push({
-                    id: `co-${Date.now()}`,
-                    text: task.title,
-                    linkedTaskId: task.id,
-                    source: 'carryover',
-                  });
-                  existing.updatedAt = `${formatCurrentTimeShort()} Local`;
-                }
-              } else {
-                draft.entries.push({
-                  id: `e-${crypto.randomUUID().slice(0, 8)}`,
-                  memberId: task.assigneeId,
-                  divisionId: task.divisionId,
-                  date,
-                  plans: [
-                    {
-                      id: `co-${Date.now()}`,
-                      text: task.title,
-                      linkedTaskId: task.id,
-                      source: 'carryover',
-                    },
-                  ],
-                  completed: [],
-                  blockers: [],
-                  mood: 'focused',
-                  updatedAt: `${formatCurrentTimeShort()} Local`,
-                  source: 'manual',
-                });
-              }
-
-              return { commit: true, value: { workspace: draft } };
-            });
+          CARRY_OVER_ROUTE,
+          { body: CarryOverSchema },
+          ({ request, body, set }) => {
+            const input = prepareCarryOver(body);
+            if (partialDeps?.proxyStandupMemberWrite) return partialDeps.proxyStandupMemberWrite(request, CARRY_OVER_PATH, input);
+            const result = carryOverStandup(store, input);
+            set.status = result.status;
+            return result.body;
           }
         )
 
@@ -493,64 +320,14 @@ export function createStandBoardApp(partialDeps?: Partial<StandBoardServerDeps>)
         )
 
         .post(
-          '/members',
-          {
-            body: t.Object({
-              name: t.String(),
-              role: t.String(),
-              email: t.Optional(t.String()),
-              timezone: t.Optional(t.String()),
-              divisionId: DivisionIdSchema,
-            }),
-          },
-          ({ body, set }) => {
-            const name = cleanString(body.name, 80);
-            const role = cleanString(body.role, 80);
-            const email = cleanString(body.email, 120);
-            const timezone = cleanString(body.timezone, 60) || 'UTC';
-            const divisionId = cleanString(body.divisionId, 40) as DivisionId;
-
-            if (!name || !role || !ALLOWED_DIVISIONS.has(divisionId)) {
-              set.status = 400;
-              return { error: 'Name, role, and valid division are required.' };
-            }
-
-            return store.transact((draft) => {
-              const parts = name.split(/\s+/).filter(Boolean);
-              const initials = (
-                parts.length >= 2
-                  ? `${parts[0][0]}${parts[parts.length - 1][0]}`
-                  : name.slice(0, 2)
-              ).toUpperCase();
-
-              const palettes = [
-                { bg: '#D1FAE5', text: '#065F46' },
-                { bg: '#DBEAFE', text: '#1E40AF' },
-                { bg: '#EDE9FE', text: '#5B21B6' },
-                { bg: '#FEF3C7', text: '#92400E' },
-                { bg: '#FCE7F3', text: '#9D174D' },
-              ];
-              const palette = palettes[draft.members.length % palettes.length];
-
-              const member = {
-                id: `m-${crypto.randomUUID().slice(0, 8)}`,
-                name,
-                initials,
-                role,
-                divisionId,
-                avatarBg: palette.bg,
-                avatarText: palette.text,
-                email:
-                  email ||
-                  `${name.toLowerCase().replace(/[^a-z0-9]/g, '.')}@standboard.team`,
-                timezone,
-                active: true,
-              };
-
-              draft.members.push(member);
-              set.status = 201;
-              return { commit: true, value: { member, workspace: draft } };
-            });
+          MEMBERS_ROUTE,
+          { body: MemberCreateSchema },
+          ({ request, body, set }) => {
+            const input = prepareMemberCreate(body);
+            if (partialDeps?.proxyStandupMemberWrite) return partialDeps.proxyStandupMemberWrite(request, MEMBERS_PATH, input);
+            const result = createMember(store, input);
+            set.status = result.status;
+            return result.body;
           }
         )
 
