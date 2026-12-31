@@ -31,7 +31,13 @@ import {
   WorkspaceRecoveryError,
   type WorkspaceStore,
 } from './store';
-import { createGeminiService, type GeminiService, type LiveSessionLike } from './geminiService';
+import {
+  createGeminiService,
+  LIVE_TRANSCRIBE_MODEL,
+  resolveLiveModel,
+  type GeminiService,
+  type LiveSessionLike,
+} from './geminiService';
 import { createDefaultWsAuthVerifier, type WsAuthVerifier } from './wsAuth';
 
 const ALLOWED_DIVISIONS = new Set<DivisionId>(['engineering', 'm2mpd', 'design']);
@@ -165,6 +171,7 @@ interface WsSessionSlot {
   transcriptionAudioPending?: boolean;
   sendSafe: (payload: Record<string, unknown>) => void;
   closeUpstream: () => void;
+  closeClient: () => void;
 }
 
 export function createStandBoardApp(partialDeps?: Partial<StandBoardServerDeps>) {
@@ -181,10 +188,7 @@ export function createStandBoardApp(partialDeps?: Partial<StandBoardServerDeps>)
   const sessionTracker: LiveSessionTracker = {
     activeCount: () => activeSessions.size,
     closeAll: () => {
-      for (const slot of activeSessions.values()) {
-        slot.closeUpstream();
-      }
-      activeSessions.clear();
+      for (const slot of activeSessions.values()) finishSlot(slot);
     },
   };
 
@@ -192,6 +196,15 @@ export function createStandBoardApp(partialDeps?: Partial<StandBoardServerDeps>)
     slot.closed = true;
     slot.closeUpstream();
     activeSessions.delete(slot.id);
+  }
+
+  function finishSlot(slot: WsSessionSlot) {
+    if (slot.closed) return;
+    slot.sendSafe({ type: 'closed' });
+    cleanupSlot(slot);
+    try {
+      slot.closeClient();
+    } catch {}
   }
 
   const app = new Elysia()
@@ -1719,7 +1732,7 @@ export function createStandBoardApp(partialDeps?: Partial<StandBoardServerDeps>)
         })
     )
 
-    // Elysia 2 Native WebSocket 1: Real-Time AI Standup Voice Interviewer (gemini-3.8-live)
+    // Elysia 2 Native WebSocket 1: Real-Time AI Standup Voice Interviewer
     .ws('/ws/live-interview', {
       query: t.Object({
         memberName: t.Optional(t.String()),
@@ -1761,6 +1774,7 @@ export function createStandBoardApp(partialDeps?: Partial<StandBoardServerDeps>)
           closed: false,
           ready: false,
           upstream: null,
+          closeClient: () => ws.close(),
           sendSafe: (payload) => {
             if (slot.closed) return;
             try {
@@ -1800,10 +1814,7 @@ export function createStandBoardApp(partialDeps?: Partial<StandBoardServerDeps>)
               onInterrupted: () => slot.sendSafe({ type: 'interrupted' }),
               onTurnComplete: () => slot.sendSafe({ type: 'turnComplete' }),
               onError: (error) => slot.sendSafe({ type: 'error', error }),
-              onClose: () => {
-                slot.sendSafe({ type: 'closed' });
-                activeSessions.delete(slotId);
-              },
+              onClose: () => finishSlot(slot),
             },
           });
 
@@ -1819,7 +1830,8 @@ export function createStandBoardApp(partialDeps?: Partial<StandBoardServerDeps>)
 
           slot.upstream = connected;
           slot.ready = true;
-          slot.sendSafe({ type: 'ready', model: 'gemini-3.8-live' });
+          const resolvedModel = connected.model ?? resolveLiveModel();
+          slot.sendSafe({ type: 'ready', model: resolvedModel, resolvedModel });
         } catch (err) {
           const msg = extractErrorMessage(
             err,
@@ -1839,13 +1851,20 @@ export function createStandBoardApp(partialDeps?: Partial<StandBoardServerDeps>)
       message(ws, body) {
         const slot = wsSlots.get(ws.raw);
         if (!slot || slot.closed || !slot.upstream) return;
-        if (typeof body.audio === 'string' && body.audio.length > 0) {
-          slot.upstream.sendRealtimeInput({
-            audio: { data: body.audio, mimeType: 'audio/pcm;rate=16000' },
-          });
-        } else if (typeof body.text === 'string' && body.text.trim()) {
-          slot.upstream.sendRealtimeInput({
-            text: body.text.trim().slice(0, 1000),
+        try {
+          if (typeof body.audio === 'string' && body.audio.length > 0) {
+            slot.upstream.sendRealtimeInput({
+              audio: { data: body.audio, mimeType: 'audio/pcm;rate=16000' },
+            });
+          } else if (typeof body.text === 'string' && body.text.trim()) {
+            slot.upstream.sendRealtimeInput({
+              text: body.text.trim().slice(0, 1000),
+            });
+          }
+        } catch {
+          slot.sendSafe({
+            type: 'error',
+            error: 'Could not forward live interview input.',
           });
         }
       },
@@ -1888,6 +1907,7 @@ export function createStandBoardApp(partialDeps?: Partial<StandBoardServerDeps>)
           closed: false,
           ready: false,
           upstream: null,
+          closeClient: () => ws.close(),
           sendSafe: (payload) => {
             if (slot.closed) return;
             try {
@@ -1918,10 +1938,7 @@ export function createStandBoardApp(partialDeps?: Partial<StandBoardServerDeps>)
               onInterim: (text) => slot.sendSafe({ type: 'interim', text }),
               onFinal: (text) => slot.sendSafe({ type: 'final', text }),
               onError: (error) => slot.sendSafe({ type: 'error', error }),
-              onClose: () => {
-                slot.sendSafe({ type: 'closed' });
-                activeSessions.delete(slotId);
-              },
+              onClose: () => finishSlot(slot),
             },
           });
 
@@ -1937,7 +1954,10 @@ export function createStandBoardApp(partialDeps?: Partial<StandBoardServerDeps>)
 
           slot.upstream = connected;
           slot.ready = true;
-          slot.sendSafe({ type: 'ready', model: 'gemini-3.5-transcribe-live' });
+          slot.sendSafe({
+            type: 'ready',
+            model: connected.model ?? LIVE_TRANSCRIBE_MODEL,
+          });
         } catch (err) {
           const msg = extractErrorMessage(
             err,

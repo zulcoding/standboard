@@ -7,7 +7,12 @@ import {
   createFileWorkspaceStore,
   createMemoryWorkspaceStore,
 } from './store';
-import type { GeminiService, LiveSessionLike } from './geminiService';
+import {
+  createGeminiService,
+  resolveLiveModel,
+  type GeminiService,
+  type LiveSessionLike,
+} from './geminiService';
 import type { WsAuthVerifier } from './wsAuth';
 import { createSeedWorkspace } from '../data/seedWorkspace';
 import { createStandBoardEdenClient } from '../services/workspaceApi';
@@ -651,6 +656,201 @@ describe('WebSocket authentication & mock-Gemini disconnect lifecycle (/ws/live-
       }
     });
   }
+});
+
+describe('Live interview upstream-close lifecycle & GEMINI_LIVE_MODEL env', () => {
+  for (const route of ['live-interview', 'live-transcribe']) {
+    test(`${route}: upstream close drops racing audio and releases the slot once`, async () => {
+      let closeProvider!: () => void;
+      let sendCalls = 0;
+      let closeCalls = 0;
+      const connect = async ({ callbacks }: { callbacks: { onClose: () => void } }) => {
+        closeProvider = callbacks.onClose;
+        return {
+          sendRealtimeInput: () => { sendCalls++; },
+          close: () => { closeCalls++; },
+        };
+      };
+      const app = createStandBoardApp({
+        gemini: createStubGeminiService({ connectLiveInterview: connect, connectLiveTranscribe: connect }),
+        verifyWsAuth: createTokenAuthVerifier(),
+      });
+      app.listen({ port: 0, hostname: '127.0.0.1' });
+      const tracker = getLiveSessionTracker(app)!;
+      const ws = new WebSocket(`ws://127.0.0.1:${app.server!.port}/ws/${route}?token=valid-firebase-jwt`);
+      try {
+        const events: string[] = [];
+        ws.onmessage = event => events.push(JSON.parse(String(event.data)).type);
+        await waitForCondition(() => events.includes('ready'));
+        expect(tracker.activeCount()).toBe(1);
+        closeProvider();
+        expect(ws.readyState).toBe(WebSocket.OPEN);
+        ws.send(JSON.stringify({ audio: 'AQID' }));
+        await waitForCondition(() => ws.readyState === WebSocket.CLOSED);
+        expect(events).toEqual(['ready', 'closed']);
+        expect(sendCalls).toBe(0);
+        expect(closeCalls).toBe(1);
+        expect(tracker.activeCount()).toBe(0);
+      } finally {
+        ws.close();
+        app.server!.stop(true);
+      }
+    });
+  }
+
+  test('closeAll cancels a pending connect instead of reviving an untracked session', async () => {
+    let finishConnect!: (session: LiveSessionLike) => void;
+    const pending = new Promise<LiveSessionLike>(resolve => { finishConnect = resolve; });
+    const app = createStandBoardApp({
+      gemini: createStubGeminiService({ connectLiveInterview: () => pending }),
+      verifyWsAuth: createTokenAuthVerifier(),
+    });
+    app.listen({ port: 0, hostname: '127.0.0.1' });
+    const tracker = getLiveSessionTracker(app)!;
+    const ws = new WebSocket(`ws://127.0.0.1:${app.server!.port}/ws/live-interview?token=valid-firebase-jwt`);
+    try {
+      let closed = 0;
+      const events: string[] = [];
+      ws.onmessage = event => events.push(JSON.parse(String(event.data)).type);
+      await waitForCondition(() => tracker.activeCount() === 1);
+      tracker.closeAll();
+      finishConnect({ sendRealtimeInput() {}, close() { closed++; } });
+      await waitForCondition(() => ws.readyState === WebSocket.CLOSED && closed === 1);
+      expect(events).toEqual(['closed']);
+      expect(closed).toBe(1);
+      expect(tracker.activeCount()).toBe(0);
+    } finally {
+      ws.close();
+      app.server!.stop(true);
+    }
+  });
+
+  test('sendRealtimeInput throwing is caught and reported, session stays tracked', async () => {
+    const app = createStandBoardApp({
+      store: createMemoryWorkspaceStore(),
+      gemini: createStubGeminiService({
+        connectLiveInterview: async () => ({
+          sendRealtimeInput: () => {
+            throw new Error('upstream already closed');
+          },
+          close: () => {},
+        }),
+      }),
+      verifyWsAuth: createTokenAuthVerifier('valid-firebase-jwt'),
+    });
+    const server = app.listen({ port: 0, hostname: '127.0.0.1' });
+    const port = server.server?.port!;
+    const tracker = getLiveSessionTracker(app)!;
+    try {
+      const frames: Array<{ type?: string; error?: string }> = [];
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${port}/ws/live-interview?token=valid-firebase-jwt&memberName=Marcus`
+      );
+      ws.onmessage = (e) => frames.push(JSON.parse(String(e.data)));
+      await waitForCondition(() => frames.some((f) => f.type === 'ready'));
+      ws.send(JSON.stringify({ audio: 'AQID' }));
+      await waitForCondition(() => frames.some((f) => f.type === 'error'));
+      expect(frames.find((f) => f.type === 'error')?.error).toBe(
+        'Could not forward live interview input.'
+      );
+      expect(tracker.activeCount()).toBe(1);
+      ws.close();
+      await waitForCondition(() => tracker.activeCount() === 0);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test('live-transcribe sendRealtimeInput throwing is caught and reported, session stays tracked', async () => {
+    let attempts = 0;
+    const app = createStandBoardApp({
+      store: createMemoryWorkspaceStore(),
+      gemini: createStubGeminiService({
+        connectLiveTranscribe: async () => ({
+          sendRealtimeInput: () => {
+            if (++attempts === 2) return;
+            throw new Error('upstream already closed');
+          },
+          close: () => {},
+        }),
+      }),
+      verifyWsAuth: createTokenAuthVerifier('valid-firebase-jwt'),
+    });
+    const server = app.listen({ port: 0, hostname: '127.0.0.1' });
+    const port = server.server?.port!;
+    const tracker = getLiveSessionTracker(app)!;
+    try {
+      const frames: Array<{ type?: string; error?: string }> = [];
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${port}/ws/live-transcribe?token=valid-firebase-jwt`
+      );
+      ws.onmessage = (e) => frames.push(JSON.parse(String(e.data)));
+      await waitForCondition(() => frames.some((f) => f.type === 'ready'));
+      ws.send(JSON.stringify({ audio: 'AQID' }));
+      await waitForCondition(() => frames.some((f) => f.type === 'error'));
+      ws.send(JSON.stringify({ audio: 'AQID' }));
+      ws.send(JSON.stringify({ audioStreamEnd: true }));
+      await waitForCondition(() => frames.filter(frame => frame.type === 'error').length === 2);
+      expect(attempts).toBe(3);
+      expect(frames.filter(frame => frame.type === 'error').map(frame => frame.error)).toEqual([
+        'Could not forward live transcription input.',
+        'Could not forward live transcription input.',
+      ]);
+      expect(tracker.activeCount()).toBe(1);
+      ws.close();
+      await waitForCondition(() => tracker.activeCount() === 0);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test('only an absent GEMINI_LIVE_MODEL selects the default', () => {
+    expect(resolveLiveModel({})).toBe('gemini-3.8-live');
+    expect(() => resolveLiveModel({ GEMINI_LIVE_MODEL: '  ' })).toThrow('GEMINI_LIVE_MODEL');
+    expect(resolveLiveModel({ GEMINI_LIVE_MODEL: ' gemini-4-live ' })).toBe('gemini-4-live');
+  });
+
+  test('GEMINI_LIVE_MODEL drives connect and ready; rejected models never retry a default', async () => {
+    const previous = process.env.GEMINI_LIVE_MODEL;
+    const attempts: string[] = [];
+    const gemini = createGeminiService({
+      createLiveClient: () => ({
+        live: {
+          async connect({ model }: { model: string }) {
+            attempts.push(model);
+            if (model === 'rejected-model') throw new Error('Model not available');
+            process.env.GEMINI_LIVE_MODEL = 'changed-after-connect';
+            return { sendRealtimeInput() {}, close() {} };
+          },
+        },
+      }) as never,
+    });
+    const app = createStandBoardApp({ gemini, verifyWsAuth: createTokenAuthVerifier() });
+    app.listen({ port: 0, hostname: '127.0.0.1' });
+    const tracker = getLiveSessionTracker(app)!;
+    try {
+      for (const model of ['gemini-4-live', 'rejected-model']) {
+        process.env.GEMINI_LIVE_MODEL = model;
+        const frames: Array<{ type: string; model?: string; resolvedModel?: string }> = [];
+        const ws = new WebSocket(`ws://127.0.0.1:${app.server!.port}/ws/live-interview?token=valid-firebase-jwt`);
+        ws.onmessage = event => frames.push(JSON.parse(String(event.data)));
+        await waitForCondition(() => frames.length > 0);
+        if (model === 'rejected-model') {
+          await waitForCondition(() => ws.readyState === WebSocket.CLOSED);
+          expect(frames.map(frame => frame.type)).toEqual(['error']);
+        } else {
+          expect(frames[0]).toMatchObject({ type: 'ready', model, resolvedModel: model });
+          ws.close();
+        }
+        await waitForCondition(() => tracker.activeCount() === 0);
+      }
+      expect(attempts).toEqual(['gemini-4-live', 'rejected-model']);
+    } finally {
+      if (previous === undefined) delete process.env.GEMINI_LIVE_MODEL;
+      else process.env.GEMINI_LIVE_MODEL = previous;
+      app.server!.stop(true);
+    }
+  });
 });
 
 describe('RFC #8: Live Board isolation, atomic store failure protection, and AI owner confirmation', () => {
@@ -1302,4 +1502,3 @@ describe('RFC #8: Live Board isolation, atomic store failure protection, and AI 
     expect(designRes.extracted[0].selected).toBe(false);
   });
 });
-
