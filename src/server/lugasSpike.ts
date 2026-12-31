@@ -7,6 +7,8 @@ import {
   AiChatSchema, AiExtractSchema, AiTranscribeSchema, AiVelocitySchema, type AiWriteProxy,
 } from './aiSchemas';
 import { createGeminiService, type GeminiService } from './geminiService';
+import { HEALTH_PATH, readHealth, STANDBOARD_JSON } from './health';
+import { createLugasLiveSockets } from './lugasLiveSockets';
 import {
   createLiveDrafts, createLiveSession, patchLiveDraft, postLiveMessage,
   prepareLiveDrafts, prepareLiveMessage, prepareLivePublish, publishLiveDrafts,
@@ -30,6 +32,7 @@ import { WorkspaceRecoveryError, type WorkspaceStore } from './store';
 import { createTask, deleteTask, patchTask } from './taskOperations';
 import { TaskCreateSchema, TaskParamsSchema, TaskPatchSchema, type TaskPatchInput } from './taskSchemas';
 import { readWorkspace, WORKSPACE_READ_PATH } from './workspaceRead';
+import { createDefaultWsAuthVerifier, type WsAuthVerifier } from './wsAuth';
 
 const TASKS_PATH = '/api/tasks';
 const TASK_PATH = '/api/tasks/:id';
@@ -83,7 +86,7 @@ const aiChatBody = standardSchema(AiChatSchema, 'Invalid chat request.');
 const aiVelocityBody = standardSchema(AiVelocitySchema, 'Invalid velocity analysis request.');
 const aiExtractBody = standardSchema(AiExtractSchema, 'Invalid standup extraction request.');
 const aiTranscribeBody = standardSchema(AiTranscribeSchema, 'Invalid audio transcription request.');
-const aiJsonInit = { headers: { 'content-type': 'application/json;charset=utf-8' } };
+const aiJsonInit = { headers: STANDBOARD_JSON };
 
 function writeErrorReply(error: unknown, init?: ResponseInit) {
   if (error instanceof WorkspaceRecoveryError) {
@@ -105,6 +108,7 @@ export function createLugasSpikeApp(
   store: WorkspaceStore,
   gemini = createGeminiService(),
   disableAiIdleTimeout?: (request: Request) => void,
+  liveRoutes = createLugasLiveSockets(gemini, createDefaultWsAuthVerifier()).routes,
 ) {
   async function aiReply<Reply extends Response>(request: Request, respond: () => Promise<Reply>) {
     try {
@@ -117,6 +121,10 @@ export function createLugasSpikeApp(
 
   return defineApp({
     routes: {
+      ...liveRoutes,
+      [HEALTH_PATH]: {
+        GET: route({ handler: () => json(200, readHealth(store), { headers: STANDBOARD_JSON }) }),
+      },
       [WORKSPACE_READ_PATH]: {
         GET: route({
           handler: () => {
@@ -312,10 +320,15 @@ export function createLugasSpikeApp(
   });
 }
 
-export function startLugasSpike(store: WorkspaceStore, gemini?: GeminiService) {
+export function startLugasSpike(
+  store: WorkspaceStore,
+  gemini = createGeminiService(),
+  verifyWsAuth = createDefaultWsAuthVerifier(),
+) {
+  const live = createLugasLiveSockets(gemini, verifyWsAuth);
   const listener = createLugasSpikeApp(store, gemini, (request) => {
     listener.timeout(request, 0);
-  }).serve({
+  }, live.routes).serve({
     hostname: '127.0.0.1', port: 0, maxRequestBodySize: REENCODED_JSON_RELAY_BUDGET,
   });
   const proxyAiWrite: AiWriteProxy = async (request, path, body) => {
@@ -383,6 +396,17 @@ export function startLugasSpike(store: WorkspaceStore, gemini?: GeminiService) {
     }
   };
   return {
+    wsOrigin: `ws://${listener.url.host}`,
+    liveSessionTracker: live.tracker,
+    async proxyHealthRead(request: Request) {
+      const destination = new URL(HEALTH_PATH, listener.url);
+      destination.search = new URL(request.url).search;
+      try {
+        return await fetch(destination, { signal: request.signal, redirect: 'manual' });
+      } catch {
+        return Response.json({ error: 'Health service unavailable.' }, { status: 502, headers: STANDBOARD_JSON });
+      }
+    },
     proxyWorkspaceRead: async (request: Request) => {
       const destination = new URL(WORKSPACE_READ_PATH, listener.url);
       destination.search = new URL(request.url).search;
