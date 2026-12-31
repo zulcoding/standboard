@@ -1,10 +1,6 @@
-import crypto from 'crypto';
-import { Elysia, NotFound, ParseError, t, ValidationError } from 'elysia';
+import { Elysia, NotFound, ParseError, ValidationError } from 'elysia';
 import { websocket } from 'elysia/websocket';
-import {
-  extractErrorMessage,
-  normalizeInterviewLanguage,
-} from '../utils/standupLogic';
+import { extractErrorMessage } from '../utils/standupLogic';
 import type {
   DivisionId,
   WorkspaceState,
@@ -14,16 +10,14 @@ import {
   WorkspaceRecoveryError,
   type WorkspaceStore,
 } from './store';
+import { createGeminiService, type GeminiService } from './geminiService';
+import { readHealth } from './health';
 import {
-  createGeminiService,
-  LIVE_TRANSCRIBE_MODEL,
-  resolveLiveModel,
-  type GeminiService,
-  type LiveSessionLike,
-} from './geminiService';
+  createLiveSessions, liveUpgradeDenial, LIVE_INTERVIEW_PATH, LIVE_TRANSCRIBE_PATH,
+  LiveInterviewBody, LiveInterviewQuery, LiveTranscribeBody, LiveTranscribeQuery, type LiveSessionTracker,
+} from './liveSockets';
 import { createDefaultWsAuthVerifier, type WsAuthVerifier } from './wsAuth';
 import { readWorkspace, WORKSPACE_READ_PATH } from './workspaceRead';
-import { cleanString } from './requestValues';
 import { analyzeVelocity, chatWithGemini, extractStandup, transcribeAudio } from './aiOperations';
 import {
   AI_CHAT_PATH, AI_CHAT_ROUTE, AI_EXTRACT_PATH, AI_EXTRACT_ROUTE, AI_TRANSCRIBE_PATH, AI_TRANSCRIBE_ROUTE,
@@ -56,8 +50,6 @@ import {
 import { createTask, deleteTask, patchTask, prepareTaskCreate, prepareTaskPatch } from './taskOperations';
 import { TaskCreateSchema, TaskParamsSchema, TaskPatchSchema, type TaskPatchInput } from './taskSchemas';
 
-const ALLOWED_VOICES = new Set(['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr']);
-
 function formatElysiaValidationError(err: unknown): string {
   if (typeof err === 'object' && err !== null) {
     const verr = err as {
@@ -85,11 +77,6 @@ function formatElysiaValidationError(err: unknown): string {
   return 'Invalid request payload.';
 }
 
-export interface LiveSessionTracker {
-  activeCount: () => number;
-  closeAll: () => void;
-}
-
 const appSessionTrackers = new WeakMap<object, LiveSessionTracker>();
 
 export function getLiveSessionTracker(app: object): LiveSessionTracker | undefined {
@@ -106,17 +93,7 @@ export interface StandBoardServerDeps {
   proxyReminderMeetWrite?: ReminderMeetWriteProxy;
   proxyLiveRoomWrite?: LiveRoomWriteProxy;
   proxyAiWrite?: AiWriteProxy;
-}
-
-interface WsSessionSlot {
-  id: string;
-  closed: boolean;
-  ready: boolean;
-  upstream: LiveSessionLike | null;
-  transcriptionAudioPending?: boolean;
-  sendSafe: (payload: Record<string, unknown>) => void;
-  closeUpstream: () => void;
-  closeClient: () => void;
+  proxyHealthRead?: (request: Request) => Promise<Response>;
 }
 
 export function createStandBoardApp(partialDeps?: Partial<StandBoardServerDeps>) {
@@ -124,33 +101,7 @@ export function createStandBoardApp(partialDeps?: Partial<StandBoardServerDeps>)
   const gemini = partialDeps?.gemini ?? createGeminiService();
   const verifyWsAuth = partialDeps?.verifyWsAuth ?? createDefaultWsAuthVerifier();
 
-  // Track active upstream Gemini Live sessions across both WS routes
-  // so disconnect-before-ready, disconnect-during-stream, and reconnect
-  // never leave zombie or duplicate upstream sessions.
-  const activeSessions = new Map<string, WsSessionSlot>();
-  const wsSlots = new WeakMap<object, WsSessionSlot>();
-
-  const sessionTracker: LiveSessionTracker = {
-    activeCount: () => activeSessions.size,
-    closeAll: () => {
-      for (const slot of activeSessions.values()) finishSlot(slot);
-    },
-  };
-
-  function cleanupSlot(slot: WsSessionSlot) {
-    slot.closed = true;
-    slot.closeUpstream();
-    activeSessions.delete(slot.id);
-  }
-
-  function finishSlot(slot: WsSessionSlot) {
-    if (slot.closed) return;
-    slot.sendSafe({ type: 'closed' });
-    cleanupSlot(slot);
-    try {
-      slot.closeClient();
-    } catch {}
-  }
+  const liveSessions = createLiveSessions(gemini);
 
   const app = new Elysia()
     .onRequest(({ request }) => {
@@ -215,13 +166,7 @@ export function createStandBoardApp(partialDeps?: Partial<StandBoardServerDeps>)
     })
     .group('/api', (api) =>
       api
-        .get('/health', () => {
-          const recovery = store.getRecoveryStatus();
-          return {
-            ok: !recovery.recoveryMode,
-            recoveryMode: recovery.recoveryMode,
-          };
-        })
+        .get('/health', ({ request }) => partialDeps?.proxyHealthRead?.(request) ?? readHealth(store))
 
         .get('/workspace', ({ set }) => {
           const result = readWorkspace(store);
@@ -488,280 +433,36 @@ export function createStandBoardApp(partialDeps?: Partial<StandBoardServerDeps>)
         })
     )
 
-    // Elysia 2 Native WebSocket 1: Real-Time AI Standup Voice Interviewer
-    .ws('/ws/live-interview', {
-      query: t.Object({
-        memberName: t.Optional(t.String()),
-        divisionName: t.Optional(t.String()),
-        voice: t.Optional(t.String()),
-        language: t.Optional(t.String()),
-        token: t.Optional(t.String()),
-      }),
-      body: t.Object({
-        audio: t.Optional(t.String()),
-        text: t.Optional(t.String()),
-      }),
+    .ws(LIVE_INTERVIEW_PATH, {
+      query: LiveInterviewQuery,
+      body: LiveInterviewBody,
       async beforeHandle({ request, query, set }) {
-        const authResult = await verifyWsAuth({
-          originHeader: request.headers.get('origin'),
-          hostHeader: request.headers.get('host'),
-          token: query.token,
-        });
-        if (!authResult.authorized) {
-          set.status = authResult.status ?? 401;
-          return {
-            error:
-              authResult.error ||
-              'Unauthorized to open Gemini Live voice interview.',
-          };
+        const denial = await liveUpgradeDenial(verifyWsAuth, 'interview', request, query.token);
+        if (denial) {
+          set.status = denial.status;
+          return denial.body;
         }
       },
-      async open(ws) {
-        const memberName = cleanString(ws.query.memberName, 80) || 'Team Member';
-        const divisionName =
-          cleanString(ws.query.divisionName, 80) || 'Product & Engineering';
-        const rawVoice = cleanString(ws.query.voice, 20) || 'Zephyr';
-        const selectedVoice = ALLOWED_VOICES.has(rawVoice) ? rawVoice : 'Zephyr';
-        const language = normalizeInterviewLanguage(ws.query.language);
-
-        const slotId = crypto.randomUUID();
-        const slot: WsSessionSlot = {
-          id: slotId,
-          closed: false,
-          ready: false,
-          upstream: null,
-          closeClient: () => ws.close(),
-          sendSafe: (payload) => {
-            if (slot.closed) return;
-            try {
-              ws.send(JSON.stringify(payload));
-            } catch {
-              // ignore socket send error on closing socket
-            }
-          },
-          closeUpstream: () => {
-            const upstream = slot.upstream;
-            slot.upstream = null;
-            if (upstream) {
-              try {
-                upstream.close();
-              } catch {
-                // ignore cleanup error
-              }
-            }
-          },
-        };
-
-        wsSlots.set(ws.raw, slot);
-        activeSessions.set(slotId, slot);
-
-        try {
-          const connected = await gemini.connectLiveInterview({
-            memberName,
-            divisionName,
-            voiceName: selectedVoice,
-            language,
-            callbacks: {
-              onAudio: (audio) => slot.sendSafe({ type: 'audio', audio }),
-              onInputTranscript: (text) =>
-                slot.sendSafe({ type: 'inputTranscript', text }),
-              onOutputTranscript: (text) =>
-                slot.sendSafe({ type: 'outputTranscript', text }),
-              onInterrupted: () => slot.sendSafe({ type: 'interrupted' }),
-              onTurnComplete: () => slot.sendSafe({ type: 'turnComplete' }),
-              onError: (error) => slot.sendSafe({ type: 'error', error }),
-              onClose: () => finishSlot(slot),
-            },
-          });
-
-          if (slot.closed || ws.readyState >= 2) {
-            try {
-              connected.close();
-            } catch {
-              // ignore cleanup
-            }
-            activeSessions.delete(slotId);
-            return;
-          }
-
-          slot.upstream = connected;
-          slot.ready = true;
-          const resolvedModel = connected.model ?? resolveLiveModel();
-          slot.sendSafe({ type: 'ready', model: resolvedModel, resolvedModel });
-        } catch (err) {
-          const msg = extractErrorMessage(
-            err,
-            'Could not connect to Gemini Live voice service.'
-          );
-          if (!slot.closed && ws.readyState < 2) {
-            slot.sendSafe({ type: 'error', error: msg });
-            try {
-              ws.close();
-            } catch {
-              // ignore close error
-            }
-          }
-          cleanupSlot(slot);
-        }
-      },
-      message(ws, body) {
-        const slot = wsSlots.get(ws.raw);
-        if (!slot || slot.closed || !slot.upstream) return;
-        try {
-          if (typeof body.audio === 'string' && body.audio.length > 0) {
-            slot.upstream.sendRealtimeInput({
-              audio: { data: body.audio, mimeType: 'audio/pcm;rate=16000' },
-            });
-          } else if (typeof body.text === 'string' && body.text.trim()) {
-            slot.upstream.sendRealtimeInput({
-              text: body.text.trim().slice(0, 1000),
-            });
-          }
-        } catch {
-          slot.sendSafe({
-            type: 'error',
-            error: 'Could not forward live interview input.',
-          });
-        }
-      },
-      close(ws) {
-        const slot = wsSlots.get(ws.raw);
-        if (slot) {
-          cleanupSlot(slot);
-        }
-      },
+      open: (ws) => liveSessions.open('interview', ws.raw, ws, ws.query),
+      message: (ws, body) => liveSessions.message('interview', ws.raw, body),
+      close: (ws) => liveSessions.close(ws.raw),
     })
-
-    // Elysia 2 Native WebSocket 2: Real-Time Streaming Audio Transcription (gemini-3.5-transcribe-live)
-    .ws('/ws/live-transcribe', {
-      query: t.Object({
-        token: t.Optional(t.String()),
-      }),
-      body: t.Object({
-        audio: t.Optional(t.String()),
-        audioStreamEnd: t.Optional(t.Literal(true)),
-      }),
+    .ws(LIVE_TRANSCRIBE_PATH, {
+      query: LiveTranscribeQuery,
+      body: LiveTranscribeBody,
       async beforeHandle({ request, query, set }) {
-        const authResult = await verifyWsAuth({
-          originHeader: request.headers.get('origin'),
-          hostHeader: request.headers.get('host'),
-          token: query.token,
-        });
-        if (!authResult.authorized) {
-          set.status = authResult.status ?? 401;
-          return {
-            error:
-              authResult.error ||
-              'Unauthorized to open live transcription stream.',
-          };
+        const denial = await liveUpgradeDenial(verifyWsAuth, 'transcribe', request, query.token);
+        if (denial) {
+          set.status = denial.status;
+          return denial.body;
         }
       },
-      async open(ws) {
-        const slotId = crypto.randomUUID();
-        const slot: WsSessionSlot = {
-          id: slotId,
-          closed: false,
-          ready: false,
-          upstream: null,
-          closeClient: () => ws.close(),
-          sendSafe: (payload) => {
-            if (slot.closed) return;
-            try {
-              ws.send(JSON.stringify(payload));
-            } catch {
-              // ignore socket send error
-            }
-          },
-          closeUpstream: () => {
-            const upstream = slot.upstream;
-            slot.upstream = null;
-            if (upstream) {
-              try {
-                upstream.close();
-              } catch {
-                // ignore cleanup
-              }
-            }
-          },
-        };
-
-        wsSlots.set(ws.raw, slot);
-        activeSessions.set(slotId, slot);
-
-        try {
-          const connected = await gemini.connectLiveTranscribe({
-            callbacks: {
-              onInterim: (text) => slot.sendSafe({ type: 'interim', text }),
-              onFinal: (text) => slot.sendSafe({ type: 'final', text }),
-              onError: (error) => slot.sendSafe({ type: 'error', error }),
-              onClose: () => finishSlot(slot),
-            },
-          });
-
-          if (slot.closed || ws.readyState >= 2) {
-            try {
-              connected.close();
-            } catch {
-              // ignore cleanup
-            }
-            activeSessions.delete(slotId);
-            return;
-          }
-
-          slot.upstream = connected;
-          slot.ready = true;
-          slot.sendSafe({
-            type: 'ready',
-            model: connected.model ?? LIVE_TRANSCRIBE_MODEL,
-          });
-        } catch (err) {
-          const msg = extractErrorMessage(
-            err,
-            'Could not connect to live transcription service.'
-          );
-          if (!slot.closed && ws.readyState < 2) {
-            slot.sendSafe({ type: 'error', error: msg });
-            try {
-              ws.close();
-            } catch {
-              // ignore close error
-            }
-          }
-          cleanupSlot(slot);
-        }
-      },
-      message(ws, body) {
-        const slot = wsSlots.get(ws.raw);
-        if (!slot || slot.closed || !slot.upstream) return;
-        if (body.audioStreamEnd && body.audio !== undefined) {
-          slot.sendSafe({ type: 'error', error: 'Send end-of-audio separately from an audio chunk.' });
-          return;
-        }
-        try {
-          if (typeof body.audio === 'string' && body.audio.length > 0) {
-            slot.upstream.sendRealtimeInput({
-              audio: { data: body.audio, mimeType: 'audio/pcm;rate=16000' },
-            });
-            slot.transcriptionAudioPending = true;
-          } else if (body.audioStreamEnd && slot.transcriptionAudioPending) {
-            // Automatic VAD remains enabled. Flush an explicit finite input without
-            // closing the socket; a subsequent chunk can start another utterance.
-            slot.upstream.sendRealtimeInput({ audioStreamEnd: true });
-            slot.transcriptionAudioPending = false;
-          }
-        } catch {
-          slot.sendSafe({ type: 'error', error: 'Could not forward live transcription input.' });
-        }
-      },
-      close(ws) {
-        const slot = wsSlots.get(ws.raw);
-        if (slot) {
-          cleanupSlot(slot);
-        }
-      },
+      open: (ws) => liveSessions.open('transcribe', ws.raw, ws, ws.query),
+      message: (ws, body) => liveSessions.message('transcribe', ws.raw, body),
+      close: (ws) => liveSessions.close(ws.raw),
     });
 
-  appSessionTrackers.set(app, sessionTracker);
+  appSessionTrackers.set(app, liveSessions);
 
   return app;
 }

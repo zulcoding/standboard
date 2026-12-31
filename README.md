@@ -90,7 +90,7 @@ GEMINI_API_KEY="YOUR_GEMINI_API_KEY"
 APP_URL="http://localhost:3000"
 ```
 
-> Never expose `GEMINI_API_KEY` in client-side code. All Gemini REST and Live WebSocket calls run exclusively through the Elysia 2 server (`src/server/*`).
+> Never expose `GEMINI_API_KEY` in client-side code. Gemini REST and Live WebSocket calls run server-side (`src/server/*`).
 
 ### Install & Run
 
@@ -107,6 +107,10 @@ The app runs on `http://localhost:3000` (Elysia 2 API & native WebSockets + Vite
 bun run build
 bun run start
 ```
+
+### Opt-in Lugas Proof
+
+`STANDBOARD_LUGAS_SPIKE=1` relays the public `GET /api/health` probe and selected REST routes to a private loopback listener. The browser and both public `/ws/live-*` routes still use Elysia. For the native Lugas WebSocket proof, connect a local test client directly to `/ws/live-interview` or `/ws/live-transcribe` at the `ws://127.0.0.1:<port>` origin printed at startup. The same token/Origin verifier gates both listeners; the private socket never falls back to Elysia. Do not expose or proxy the proof listener. See [the mock-only proof and transport limits](docs/reports/issues/22.md) before trying it. Live Gemini and the microphone were not verified on the Lugas path.
 
 ---
 

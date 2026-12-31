@@ -19,13 +19,15 @@ async function startServer() {
   }
 
   const gemini = createGeminiService();
+  const verifyWsAuth = createDefaultWsAuthVerifier();
   const lugas = process.env.STANDBOARD_LUGAS_SPIKE === '1'
-    ? (await import('./src/server/lugasSpike')).startLugasSpike(store, gemini)
+    ? (await import('./src/server/lugasSpike')).startLugasSpike(store, gemini, verifyWsAuth)
     : undefined;
   const app = createStandBoardApp({
     store,
     gemini,
-    verifyWsAuth: createDefaultWsAuthVerifier(),
+    verifyWsAuth,
+    proxyHealthRead: lugas?.proxyHealthRead,
     proxyWorkspaceRead: lugas?.proxyWorkspaceRead,
     proxyTaskWrite: lugas?.proxyTaskWrite,
     proxyStandupMemberWrite: lugas?.proxyStandupMemberWrite,
@@ -115,6 +117,7 @@ async function startServer() {
   }
 
   console.log(`StandBoard Elysia 2 server running on http://0.0.0.0:${PORT}`);
+  if (lugas) console.log(`StandBoard opt-in Lugas WebSocket proof listening on ${lugas.wsOrigin}`);
 }
 
 startServer().catch((err) => {
