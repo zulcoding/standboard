@@ -219,7 +219,7 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
   const [interimTranscript, setInterimTranscript] = useState('');
   const [finalTranscript, setFinalTranscript] = useState('');
 
-  const transcribeFinalWaiterRef = useRef<(() => void) | null>(null);
+  const transcribeCloseWaiterRef = useRef<(() => void) | null>(null);
   const transcribeWsRef = useRef<LiveTranscribeEdenSocket | null>(null);
   const transcribeAudioCtxRef = useRef<AudioContext | null>(null);
   const transcribeStreamRef = useRef<MediaStream | null>(null);
@@ -268,17 +268,8 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
     setInterviewStatus('idle');
   };
 
-  const cleanupTranscribeResources = () => {
-    transcriptionGeneration.current += 1;
+  const stopTranscribeCapture = () => {
     transcribeActiveRef.current = false;
-    transcribeFinalWaiterRef.current?.();
-    transcribeFinalWaiterRef.current = null;
-    try {
-      transcribeWsRef.current?.close();
-    } catch {
-      // ignore
-    }
-    transcribeWsRef.current = null;
     try {
       transcribeStreamRef.current?.getTracks().forEach((t) => t.stop());
     } catch {
@@ -293,48 +284,43 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
     transcribeAudioCtxRef.current = null;
   };
 
+  const cleanupTranscribeResources = () => {
+    transcriptionGeneration.current += 1;
+    stopTranscribeCapture();
+    transcribeCloseWaiterRef.current?.();
+    transcribeCloseWaiterRef.current = null;
+    try {
+      transcribeWsRef.current?.close();
+    } catch {
+      // ignore
+    }
+    transcribeWsRef.current = null;
+  };
+
+  const finishLiveTranscription = () => {
+    cleanupTranscribeResources();
+    setTranscribeStatus('idle');
+    setInterimTranscript('');
+  };
+
   const stopLiveTranscription = async () => {
+    if (transcribeCloseWaiterRef.current) return;
     const socket = transcribeWsRef.current;
     if (!socket || !transcribeActiveRef.current || socket.ws.readyState !== WebSocket.OPEN) {
-      cleanupTranscribeResources();
-      setTranscribeStatus('idle');
-      setInterimTranscript('');
+      finishLiveTranscription();
       return;
     }
-    // Stop capturing immediately, but keep the socket open briefly so the
-    // upstream can flush the final utterance after audioStreamEnd.
-    transcribeActiveRef.current = false;
-    try {
-      transcribeStreamRef.current?.getTracks().forEach((t) => t.stop());
-    } catch {
-      // ignore
-    }
-    transcribeStreamRef.current = null;
-    try {
-      void transcribeAudioCtxRef.current?.close();
-    } catch {
-      // ignore
-    }
-    transcribeAudioCtxRef.current = null;
-
-    const waitForFinal = new Promise<void>((resolve) => {
-      transcribeFinalWaiterRef.current = resolve;
+    stopTranscribeCapture();
+    const waitForClose = new Promise<void>((resolve) => {
+      transcribeCloseWaiterRef.current = resolve;
     });
     try {
       await flushTranscriptionBeforeClose({
         sendAudioStreamEnd: () => socket.send({ audioStreamEnd: true }),
-        waitForFinal,
-        timeoutMs: 1000,
+        waitForClose,
       });
     } finally {
-      // Only tear down if no newer transcription session replaced this one.
-      // finally: a failed flush must never leave the UI stuck 'live' or
-      // leak the final waiter.
-      if (transcribeWsRef.current === socket) {
-        cleanupTranscribeResources();
-        setTranscribeStatus('idle');
-        setInterimTranscript('');
-      }
+      if (transcribeWsRef.current === socket) finishLiveTranscription();
     }
   };
 
@@ -575,8 +561,6 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
               prev ? `${prev} ${data.text}`.trim() : data.text!
             );
             setInterimTranscript('');
-            transcribeFinalWaiterRef.current?.();
-            transcribeFinalWaiterRef.current = null;
           } else if (data.type === 'error') {
             hadServerError = true;
             setTranscribeError(data.error || 'Live transcription error.');
@@ -584,7 +568,7 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
             setTranscribeStatus('error');
           } else if (data.type === 'closed') {
             if (!hadServerError) {
-              stopLiveTranscription();
+              finishLiveTranscription();
             }
           }
         } catch {
@@ -606,8 +590,8 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
 
       socket.on('close', () => {
         if (!isCurrent() || transcribeWsRef.current !== socket) return;
-        if (!hadServerError && transcribeActiveRef.current) {
-          stopLiveTranscription();
+        if (!hadServerError && (transcribeActiveRef.current || transcribeCloseWaiterRef.current)) {
+          finishLiveTranscription();
         } else if (
           !hadServerError &&
           !transcribeActiveRef.current &&

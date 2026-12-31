@@ -86,27 +86,42 @@ test('empty chunks and stray turnComplete/interrupted are no-ops', () => {
   assert.equal(turns[0].complete, false);
 });
 
-test('stop flush sends audioStreamEnd before close and captures a fast final', async () => {
+test('stop flush sends audioStreamEnd immediately and releases on socket close', async () => {
   const sent: string[] = [];
-  let resolveFinal!: () => void;
-  const waitForFinal = new Promise<void>((resolve) => {
-    resolveFinal = resolve;
+  let resolveClose!: () => void;
+  const waitForClose = new Promise<void>((resolve) => {
+    resolveClose = resolve;
   });
   const flush = flushTranscriptionBeforeClose({
     sendAudioStreamEnd: () => sent.push('audioStreamEnd'),
-    waitForFinal,
-    timeoutMs: 1000,
+    waitForClose,
   });
   assert.deepEqual(sent, ['audioStreamEnd']);
-  resolveFinal();
-  assert.equal(await flush, 'final');
+  resolveClose();
+  assert.equal(await flush, 'closed');
+});
+
+test('stop keeps the socket open for the 850 ms final tail but drains in under a second', async () => {
+  const events: string[] = [];
+  const started = performance.now();
+  const flush = flushTranscriptionBeforeClose({
+    sendAudioStreamEnd() {
+      events.push('EOF', 'first final');
+      setTimeout(() => events.push('last final'), 850);
+    },
+    waitForClose: new Promise<void>(() => {}),
+  });
+  assert.deepEqual(events, ['EOF', 'first final']);
+  assert.equal(await flush, 'timeout');
+  assert.deepEqual(events, ['EOF', 'first final', 'last final']);
+  assert.ok(performance.now() - started < 1000);
 });
 
 test('stop flush never hangs past the timeout and handles no socket', async () => {
   const started = Date.now();
   const result = await flushTranscriptionBeforeClose({
     sendAudioStreamEnd: () => {},
-    waitForFinal: new Promise<void>(() => {}),
+    waitForClose: new Promise<void>(() => {}),
     timeoutMs: 50,
   });
   assert.equal(result, 'timeout');
@@ -114,7 +129,7 @@ test('stop flush never hangs past the timeout and handles no socket', async () =
   assert.equal(
     await flushTranscriptionBeforeClose({
       sendAudioStreamEnd: null,
-      waitForFinal: null,
+      waitForClose: Promise.resolve(),
     }),
     'unavailable'
   );
@@ -137,7 +152,7 @@ test('stop flush resolves unavailable instead of rejecting when send throws', as
     sendAudioStreamEnd: () => {
       throw new Error('socket closed');
     },
-    waitForFinal: new Promise<void>(() => {}),
+    waitForClose: new Promise<void>(() => {}),
     timeoutMs: 50,
   });
   assert.equal(result, 'unavailable');

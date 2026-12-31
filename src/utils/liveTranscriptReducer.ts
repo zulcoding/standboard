@@ -83,19 +83,12 @@ export function formatInterviewTranscript(
     .join('\n');
 }
 
-/**
- * Ask the live-transcription upstream to flush its final utterance and
- * wait briefly for that final event before the caller closes the socket.
- * Resolves 'final' when the final event arrives in time, 'timeout' when
- * the wait elapses (caller should close anyway; never hangs), and
- * 'unavailable' when there is no open socket to flush.
- */
 export async function flushTranscriptionBeforeClose(options: {
   sendAudioStreamEnd: (() => void) | null;
-  waitForFinal: Promise<void> | null;
+  waitForClose: Promise<void>;
   timeoutMs?: number;
-}): Promise<'final' | 'timeout' | 'unavailable'> {
-  const { sendAudioStreamEnd, waitForFinal } = options;
+}): Promise<'closed' | 'timeout' | 'unavailable'> {
+  const { sendAudioStreamEnd, waitForClose } = options;
   if (!sendAudioStreamEnd) return 'unavailable';
   try {
     sendAudioStreamEnd();
@@ -104,12 +97,11 @@ export async function flushTranscriptionBeforeClose(options: {
     // caller still tears down via its finally block.
     return 'unavailable';
   }
-  if (!waitForFinal) return 'timeout';
-  const timeoutMs = options.timeoutMs ?? 1000;
+  const timeoutMs = options.timeoutMs ?? 925;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
-      waitForFinal.then(() => 'final' as const),
+      waitForClose.then(() => 'closed' as const),
       new Promise<'timeout'>((resolve) => {
         timer = setTimeout(() => resolve('timeout'), timeoutMs);
       }),
