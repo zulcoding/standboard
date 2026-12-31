@@ -27,6 +27,7 @@ async function startServer() {
     verifyWsAuth: createDefaultWsAuthVerifier(),
     proxyWorkspaceRead: lugas?.proxyWorkspaceRead,
     proxyTaskWrite: lugas?.proxyTaskWrite,
+    proxyStandupMemberWrite: lugas?.proxyStandupMemberWrite,
   });
 
   let stopVite: (() => Promise<void>) | undefined;
