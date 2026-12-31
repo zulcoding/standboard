@@ -19,13 +19,14 @@ async function startServer() {
   }
 
   const lugas = process.env.STANDBOARD_LUGAS_SPIKE === '1'
-    ? (await import('./src/server/lugasSpike')).startLugasWorkspaceRead(store)
+    ? (await import('./src/server/lugasSpike')).startLugasSpike(store)
     : undefined;
   const app = createStandBoardApp({
     store,
     gemini: createGeminiService(),
     verifyWsAuth: createDefaultWsAuthVerifier(),
     proxyWorkspaceRead: lugas?.proxyWorkspaceRead,
+    proxyTaskWrite: lugas?.proxyTaskWrite,
   });
 
   let stopVite: (() => Promise<void>) | undefined;

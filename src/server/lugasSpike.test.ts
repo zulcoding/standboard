@@ -5,12 +5,12 @@ import type { AppContract } from 'lugas';
 import { createStandBoardEdenClient } from '../services/workspaceApi';
 import { createStandBoardApp } from './app';
 import { createLugasInterviewProof, INTERVIEW_PATH } from './lugasInterviewProof';
-import { createLugasWorkspaceApp, startLugasWorkspaceRead } from './lugasSpike';
+import { createLugasSpikeApp, startLugasSpike } from './lugasSpike';
 import { createMemoryWorkspaceStore } from './store';
 import { WORKSPACE_READ_PATH } from './workspaceRead';
 import { createDefaultWsAuthVerifier } from './wsAuth';
 
-type WorkspaceContract = AppContract<ReturnType<typeof createLugasWorkspaceApp>>;
+type WorkspaceContract = AppContract<ReturnType<typeof createLugasSpikeApp>>;
 
 test.each([
   ['healthy', undefined],
@@ -20,7 +20,7 @@ test.each([
   async (_mode, recoveryReason) => {
     const store = createMemoryWorkspaceStore(undefined, recoveryReason);
     const legacy = createStandBoardApp({ store });
-    const sidecar = startLugasWorkspaceRead(store);
+    const sidecar = startLugasSpike(store);
     const publicApp = createStandBoardApp({ store, proxyWorkspaceRead: sidecar.proxyWorkspaceRead });
     publicApp.listen({ hostname: '127.0.0.1', port: 0 });
     const baseUrl = publicApp.server!.url.origin;

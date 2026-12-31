@@ -11,7 +11,6 @@ import {
   resolveExtractedDraftOwner,
   selectPublishableLiveDrafts,
   validateStandupInput,
-  validateTaskInput,
 } from '../utils/standupLogic';
 import type {
   DivisionId,
@@ -22,9 +21,6 @@ import type {
   ReminderConfig,
   ReminderLog,
   StandupEntry,
-  TaskItem,
-  TaskPriority,
-  TaskStatus,
   WorkspaceState,
 } from '../types/standup';
 import {
@@ -41,6 +37,9 @@ import {
 } from './geminiService';
 import { createDefaultWsAuthVerifier, type WsAuthVerifier } from './wsAuth';
 import { readWorkspace, WORKSPACE_READ_PATH } from './workspaceRead';
+import { cleanString, DivisionIdSchema } from './requestValues';
+import { createTask, deleteTask, patchTask, prepareTaskCreate, prepareTaskPatch } from './taskOperations';
+import { TaskCreateSchema, TaskParamsSchema, TaskPatchSchema, type TaskPatchInput } from './taskSchemas';
 
 const ALLOWED_DIVISIONS = new Set<DivisionId>(['engineering', 'm2mpd', 'design']);
 const ALLOWED_CHAT_MODELS = new Set([
@@ -60,33 +59,7 @@ const ALLOWED_AUDIO_MIMES = new Set([
   'audio/m4a',
   'audio/aac',
 ]);
-const ALLOWED_TASK_STATUSES = new Set<TaskStatus>(['todo', 'in_progress', 'blocked', 'done']);
-const ALLOWED_TASK_PRIORITIES = new Set<TaskPriority>(['low', 'medium', 'high']);
 const ALLOWED_VOICES = new Set(['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr']);
-
-const DivisionIdSchema = t.Union([
-  t.Literal('engineering'),
-  t.Literal('m2mpd'),
-  t.Literal('design'),
-]);
-
-const TaskStatusSchema = t.Union([
-  t.Literal('todo'),
-  t.Literal('in_progress'),
-  t.Literal('blocked'),
-  t.Literal('done'),
-]);
-
-const TaskPrioritySchema = t.Union([
-  t.Literal('low'),
-  t.Literal('medium'),
-  t.Literal('high'),
-]);
-
-function cleanString(value: unknown, maxLen = 500): string {
-  if (typeof value !== 'string') return '';
-  return value.trim().slice(0, maxLen);
-}
 
 function formatCurrentTimeShort(): string {
   const now = new Date();
@@ -164,6 +137,7 @@ export interface StandBoardServerDeps {
   gemini: GeminiService;
   verifyWsAuth: WsAuthVerifier;
   proxyWorkspaceRead?: (request: Request) => Promise<Response>;
+  proxyTaskWrite?: (request: Request, body?: TaskPatchInput) => Promise<Response>;
 }
 
 interface WsSessionSlot {
@@ -485,208 +459,36 @@ export function createStandBoardApp(partialDeps?: Partial<StandBoardServerDeps>)
 
         .post(
           '/tasks',
-          {
-            body: t.Object({
-              title: t.String(),
-              project: t.String(),
-              divisionId: DivisionIdSchema,
-              assigneeId: t.String(),
-              status: t.Optional(TaskStatusSchema),
-              priority: t.Optional(TaskPrioritySchema),
-              dueDate: t.String(),
-              notes: t.Optional(t.String()),
-              googleTaskId: t.Optional(t.String()),
-              googleTaskListId: t.Optional(t.String()),
-            }),
-          },
-          ({ body, set }) => {
-            const title = cleanString(body.title, 180);
-            const project = cleanString(body.project, 80);
-            const divisionId = cleanString(body.divisionId, 40) as DivisionId;
-            const assigneeId = cleanString(body.assigneeId, 80);
-            const status = (cleanString(body.status, 20) || 'todo') as TaskStatus;
-            const priority = (cleanString(body.priority, 20) || 'medium') as TaskPriority;
-            const dueDate = cleanString(body.dueDate, 20);
-            const notes = cleanString(body.notes, 1000);
-            const googleTaskId = cleanString(body.googleTaskId, 160) || undefined;
-            const googleTaskListId = cleanString(body.googleTaskListId, 160) || undefined;
-
-            if (!ALLOWED_DIVISIONS.has(divisionId)) {
-              set.status = 400;
-              return { error: 'Invalid division.' };
-            }
-            if (
-              !ALLOWED_TASK_STATUSES.has(status) ||
-              !ALLOWED_TASK_PRIORITIES.has(priority)
-            ) {
-              set.status = 400;
-              return { error: 'Invalid task status or priority.' };
-            }
-
-            const validation = validateTaskInput({ title, project, dueDate, assigneeId });
-            if (!validation.valid) {
-              set.status = 400;
-              return { error: validation.error || 'Invalid task payload.' };
-            }
-
-            return store.transact((draft) => {
-              const assignee = draft.members.find(
-                (m) => m.id === assigneeId && m.divisionId === divisionId && m.active
-              );
-              if (!assignee) {
-                set.status = 400;
-                return {
-                  commit: false,
-                  value: { error: 'Assignee must be an active member of this division.' },
-                };
-              }
-
-              const nowIso = new Date().toISOString();
-              const task: TaskItem = {
-                id: `t-${crypto.randomUUID().slice(0, 8)}`,
-                title,
-                project,
-                divisionId,
-                assigneeId,
-                status,
-                priority,
-                dueDate,
-                notes,
-                googleTaskId,
-                googleTaskListId,
-                createdAt: nowIso,
-                updatedAt: nowIso,
-              };
-
-              draft.tasks.unshift(task);
-              set.status = 201;
-              return { commit: true, value: { task, workspace: draft } };
-            });
+          { body: TaskCreateSchema },
+          ({ request, body, set }) => {
+            const input = prepareTaskCreate(body);
+            if (partialDeps?.proxyTaskWrite) return partialDeps.proxyTaskWrite(request, input);
+            const result = createTask(store, input);
+            set.status = result.status;
+            return result.body;
           }
         )
 
         .patch(
           '/tasks/:id',
-          {
-            params: t.Object({ id: t.String() }),
-            body: t.Object({
-              title: t.Optional(t.String()),
-              project: t.Optional(t.String()),
-              assigneeId: t.Optional(t.String()),
-              status: t.Optional(TaskStatusSchema),
-              priority: t.Optional(TaskPrioritySchema),
-              dueDate: t.Optional(t.String()),
-              notes: t.Optional(t.String()),
-              googleTaskId: t.Optional(t.String()),
-              googleTaskListId: t.Optional(t.String()),
-            }),
-          },
-          ({ params, body, set }) => {
-            const id = cleanString(params.id, 80);
-
-            return store.transact((draft) => {
-              const task = draft.tasks.find((tItem) => tItem.id === id);
-              if (!task) {
-                set.status = 404;
-                return { commit: false, value: { error: 'Task not found.' } };
-              }
-
-              // Stage edits so a validation failure cannot mutate the stored task.
-              const updatedTask = { ...task };
-              if (body.dueDate !== undefined) {
-                const nextDue = cleanString(body.dueDate, 20);
-                if (!isValidIsoDate(nextDue)) {
-                  set.status = 400;
-                  return {
-                    commit: false,
-                    value: { error: 'Due date must be a valid YYYY-MM-DD calendar date.' },
-                  };
-                }
-                updatedTask.dueDate = nextDue;
-              }
-              if (body.title !== undefined) {
-                const nextTitle = cleanString(body.title, 180);
-                if (!nextTitle) {
-                  set.status = 400;
-                  return {
-                    commit: false,
-                    value: { error: 'Task title cannot be empty.' },
-                  };
-                }
-                updatedTask.title = nextTitle;
-              }
-              if (body.project !== undefined) {
-                const nextProject = cleanString(body.project, 80);
-                if (nextProject) updatedTask.project = nextProject;
-              }
-              if (body.assigneeId !== undefined) {
-                const nextAssignee = cleanString(body.assigneeId, 80);
-                if (
-                  !draft.members.some(
-                    (m) =>
-                      m.id === nextAssignee &&
-                      m.divisionId === task.divisionId &&
-                      m.active
-                  )
-                ) {
-                  set.status = 400;
-                  return {
-                    commit: false,
-                    value: { error: 'Assignee must be an active member of this division.' },
-                  };
-                }
-                updatedTask.assigneeId = nextAssignee;
-              }
-              if (body.status !== undefined) {
-                const nextStatus = cleanString(body.status, 20) as TaskStatus;
-                if (!ALLOWED_TASK_STATUSES.has(nextStatus)) {
-                  set.status = 400;
-                  return { commit: false, value: { error: 'Invalid status.' } };
-                }
-                updatedTask.status = nextStatus;
-              }
-              if (body.priority !== undefined) {
-                const nextPriority = cleanString(body.priority, 20) as TaskPriority;
-                if (!ALLOWED_TASK_PRIORITIES.has(nextPriority)) {
-                  set.status = 400;
-                  return { commit: false, value: { error: 'Invalid priority.' } };
-                }
-                updatedTask.priority = nextPriority;
-              }
-              if (body.notes !== undefined) {
-                updatedTask.notes = cleanString(body.notes, 1000);
-              }
-              if (body.googleTaskId !== undefined) {
-                updatedTask.googleTaskId = cleanString(body.googleTaskId, 160) || undefined;
-              }
-              if (body.googleTaskListId !== undefined) {
-                updatedTask.googleTaskListId = cleanString(body.googleTaskListId, 160) || undefined;
-              }
-
-              updatedTask.updatedAt = new Date().toISOString();
-              Object.assign(task, updatedTask);
-              return { commit: true, value: { task, workspace: draft } };
-            });
+          { params: TaskParamsSchema, body: TaskPatchSchema },
+          ({ request, params, body, set }) => {
+            const input = prepareTaskPatch(body);
+            if (partialDeps?.proxyTaskWrite) return partialDeps.proxyTaskWrite(request, input);
+            const result = patchTask(store, params.id, input);
+            set.status = result.status;
+            return result.body;
           }
         )
 
         .delete(
           '/tasks/:id',
-          {
-            params: t.Object({ id: t.String() }),
-          },
-          ({ params, set }) => {
-            const id = cleanString(params.id, 80);
-
-            return store.transact((draft) => {
-              const before = draft.tasks.length;
-              draft.tasks = draft.tasks.filter((tItem) => tItem.id !== id);
-              if (draft.tasks.length === before) {
-                set.status = 404;
-                return { commit: false, value: { error: 'Task not found.' } };
-              }
-              return { commit: true, value: { workspace: draft } };
-            });
+          { params: TaskParamsSchema },
+          ({ request, params, set }) => {
+            if (partialDeps?.proxyTaskWrite) return partialDeps.proxyTaskWrite(request);
+            const result = deleteTask(store, params.id);
+            set.status = result.status;
+            return result.body;
           }
         )
 
