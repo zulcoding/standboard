@@ -1,7 +1,7 @@
 name: Standboard CI and Lighthouse
 on:
   push:
-    branches: [main, ci/dot-standboard-lighthouse, test/dot-standboard-release-coverage, test/dot-standboard-gemini-live-qa]
+    branches: [main, ci/dot-standboard-lighthouse, test/dot-standboard-release-coverage, test/dot-standboard-gemini-live-qa, fix/live-transcript-reducer, fix/live-ws-lifecycle-env-model]
   pull_request:
     branches: [main, ci/dot-standboard-lighthouse]
   workflow_dispatch:
@@ -23,6 +23,8 @@ jobs:
           node-version: '24.22.3'
       - name: Install locked dependencies
         run: npx --yes bun@1.4.5 install --frozen-lockfile
+      - name: Typecheck
+        run: npx --yes bun@1.4.5 run lint
       - name: Run unit and API tests
         run: npx --yes bun@1.4.5 run test
       - name: Verify Gemini smoke harness with a mock provider
