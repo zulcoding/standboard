@@ -3,13 +3,10 @@ import { Elysia, NotFound, ParseError, t, ValidationError } from 'elysia';
 import { websocket } from 'elysia/websocket';
 import {
   extractErrorMessage,
-  isValidIsoDate,
   normalizeInterviewLanguage,
-  resolveExtractedDraftOwner,
 } from '../utils/standupLogic';
 import type {
   DivisionId,
-  LiveDraftActivity,
   WorkspaceState,
 } from '../types/standup';
 import {
@@ -26,10 +23,16 @@ import {
 } from './geminiService';
 import { createDefaultWsAuthVerifier, type WsAuthVerifier } from './wsAuth';
 import { readWorkspace, WORKSPACE_READ_PATH } from './workspaceRead';
-import { cleanString, DivisionIdSchema } from './requestValues';
+import { cleanString } from './requestValues';
+import { analyzeVelocity, chatWithGemini, extractStandup, transcribeAudio } from './aiOperations';
 import {
-  ALLOWED_DIVISIONS, createLiveDrafts, createLiveSession, patchLiveDraft, postLiveMessage,
-  prepareLiveDrafts, prepareLiveMessage, prepareLivePublish, publishLiveDrafts, validateSessionOwnership,
+  AI_CHAT_PATH, AI_CHAT_ROUTE, AI_EXTRACT_PATH, AI_EXTRACT_ROUTE, AI_TRANSCRIBE_PATH, AI_TRANSCRIBE_ROUTE,
+  AI_VELOCITY_PATH, AI_VELOCITY_ROUTE, AiChatSchema, AiExtractSchema, AiTranscribeSchema, AiVelocitySchema,
+  type AiWriteProxy,
+} from './aiSchemas';
+import {
+  createLiveDrafts, createLiveSession, patchLiveDraft, postLiveMessage,
+  prepareLiveDrafts, prepareLiveMessage, prepareLivePublish, publishLiveDrafts,
 } from './liveRoomOperations';
 import {
   LIVE_DRAFT_ROUTE, LIVE_DRAFTS_PATH, LIVE_DRAFTS_ROUTE, LIVE_MESSAGES_PATH, LIVE_MESSAGES_ROUTE,
@@ -53,23 +56,6 @@ import {
 import { createTask, deleteTask, patchTask, prepareTaskCreate, prepareTaskPatch } from './taskOperations';
 import { TaskCreateSchema, TaskParamsSchema, TaskPatchSchema, type TaskPatchInput } from './taskSchemas';
 
-const ALLOWED_CHAT_MODELS = new Set([
-  'gemini-4-hydrogen',
-  'gemini-3.1-flash-lite',
-  'gemini-4-neon',
-  'gemini-4-carbon',
-]);
-const ALLOWED_AUDIO_MIMES = new Set([
-  'audio/mp3',
-  'audio/mpeg',
-  'audio/wav',
-  'audio/x-wav',
-  'audio/webm',
-  'audio/ogg',
-  'audio/mp4',
-  'audio/m4a',
-  'audio/aac',
-]);
 const ALLOWED_VOICES = new Set(['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr']);
 
 function formatElysiaValidationError(err: unknown): string {
@@ -119,6 +105,7 @@ export interface StandBoardServerDeps {
   proxyStandupMemberWrite?: StandupMemberWriteProxy;
   proxyReminderMeetWrite?: ReminderMeetWriteProxy;
   proxyLiveRoomWrite?: LiveRoomWriteProxy;
+  proxyAiWrite?: AiWriteProxy;
 }
 
 interface WsSessionSlot {
@@ -434,269 +421,43 @@ export function createStandBoardApp(partialDeps?: Partial<StandBoardServerDeps>)
         )
 
         .post(
-          '/ai/chat',
-          {
-            body: t.Object({
-              message: t.String(),
-              model: t.Optional(t.String()),
-              highThinking: t.Optional(t.Boolean()),
-              rolePersona: t.Optional(t.String()),
-              divisionId: t.Optional(DivisionIdSchema),
-              history: t.Optional(
-                t.Array(
-                  t.Object({
-                    role: t.Union([t.Literal('user'), t.Literal('model')]),
-                    text: t.String(),
-                  })
-                )
-              ),
-            }),
-          },
-          async ({ body, set }) => {
-            const workspace = store.getState();
-            const message = cleanString(body.message, 4000);
-            if (!message) {
-              set.status = 400;
-              return { error: 'Message cannot be empty.' };
-            }
-
-            const highThinking = Boolean(body.highThinking);
-            const requestedModel = cleanString(body.model, 60);
-            const model = highThinking
-              ? 'gemini-4-carbon'
-              : ALLOWED_CHAT_MODELS.has(requestedModel)
-              ? requestedModel
-              : 'gemini-4-hydrogen';
-
-            const rolePersona = cleanString(body.rolePersona, 60) || 'scrum-coach';
-            const divisionId = (cleanString(body.divisionId, 40) ||
-              'engineering') as DivisionId;
-            const division = workspace.divisions.find((d) => d.id === divisionId);
-            const divMembers = workspace.members.filter(
-              (m) => m.divisionId === divisionId && m.active
-            );
-            const divTasks = workspace.tasks.filter((tItem) => tItem.divisionId === divisionId);
-            const recentEntries = workspace.entries
-              .filter((e) => e.divisionId === divisionId)
-              .slice(-15);
-
-            const history = Array.isArray(body.history)
-              ? body.history
-                  .slice(-16)
-                  .filter(
-                    (h): h is { role: 'user' | 'model'; text: string } =>
-                      (h.role === 'user' || h.role === 'model') &&
-                      typeof h.text === 'string' &&
-                      h.text.trim().length > 0
-                  )
-              : [];
-
-            try {
-              return await gemini.chat({
-                message,
-                model,
-                highThinking,
-                rolePersona,
-                divisionId,
-                division,
-                members: divMembers,
-                tasks: divTasks,
-                recentEntries,
-                history,
-              });
-            } catch (err) {
-              set.status = 500;
-              return {
-                error: extractErrorMessage(err, 'Failed to generate AI response.'),
-              };
-            }
+          AI_CHAT_ROUTE,
+          { body: AiChatSchema },
+          async ({ request, body, set }) => {
+            if (partialDeps?.proxyAiWrite) return partialDeps.proxyAiWrite(request, AI_CHAT_PATH, body);
+            const result = await chatWithGemini(store, gemini, body);
+            set.status = result.status;
+            return result.body;
           }
         )
-
         .post(
-          '/ai/velocity-analysis',
-          {
-            body: t.Object({
-              divisionId: t.Optional(DivisionIdSchema),
-              date: t.Optional(t.String()),
-            }),
-          },
-          async ({ body, set }) => {
-            const workspace = store.getState();
-            const divisionId = (cleanString(body.divisionId, 40) ||
-              'engineering') as DivisionId;
-            const date = cleanString(body.date, 20) || '2026-12-03';
-            if (!isValidIsoDate(date)) {
-              set.status = 400;
-              return { error: 'Invalid calendar date (expected valid YYYY-MM-DD).' };
-            }
-
-            const division = workspace.divisions.find((d) => d.id === divisionId);
-            const members = workspace.members.filter(
-              (m) => m.divisionId === divisionId && m.active
-            );
-            const entries = workspace.entries.filter((e) => e.divisionId === divisionId);
-            const tasks = workspace.tasks.filter((tItem) => tItem.divisionId === divisionId);
-
-            try {
-              return await gemini.velocityAnalysis({
-                divisionName: division?.name ?? divisionId,
-                date,
-                members,
-                entries,
-                tasks,
-              });
-            } catch (err) {
-              set.status = 500;
-              return {
-                error: extractErrorMessage(
-                  err,
-                  'Failed to run deep velocity analysis.'
-                ),
-              };
-            }
+          AI_VELOCITY_ROUTE,
+          { body: AiVelocitySchema },
+          async ({ request, body, set }) => {
+            if (partialDeps?.proxyAiWrite) return partialDeps.proxyAiWrite(request, AI_VELOCITY_PATH, body);
+            const result = await analyzeVelocity(store, gemini, body);
+            set.status = result.status;
+            return result.body;
           }
         )
-
         .post(
-          '/ai/extract-standup',
-          {
-            body: t.Object({
-              divisionId: DivisionIdSchema,
-              sessionId: t.Optional(t.String()),
-              transcript: t.Optional(t.String()),
-            }),
-          },
-          async ({ body, set }) => {
-            store.assertWritable();
-            const snapshot = store.getState();
-
-            const divisionId = cleanString(body.divisionId, 40) as DivisionId;
-            if (!ALLOWED_DIVISIONS.has(divisionId)) {
-              set.status = 400;
-              return { error: 'Invalid division.' };
-            }
-
-            const sessionCheck = validateSessionOwnership(
-              snapshot,
-              divisionId,
-              body.sessionId
-            );
-            if (!sessionCheck.ok) {
-              set.status = 400;
-              return { error: sessionCheck.error };
-            }
-            const targetSessionId = sessionCheck.sessionId;
-
-            const transcriptText = cleanString(body.transcript, 12000);
-            const members = snapshot.members.filter(
-              (m) => m.divisionId === divisionId && m.active
-            );
-
-            // Strictly scope transcript extraction to the requested division + session.
-            const sourceText =
-              transcriptText ||
-              snapshot.liveMessages
-                .filter(
-                  (m) =>
-                    m.divisionId === divisionId && m.sessionId === targetSessionId
-                )
-                .map((m) => `${m.speakerName}: ${m.text}`)
-                .join('\n');
-
-            if (!sourceText.trim()) {
-              set.status = 400;
-              return {
-                error:
-                  'No transcript or conversation messages in this division session to extract from.',
-              };
-            }
-
-            try {
-              const parsed = await gemini.extractStandup({ members, sourceText });
-              const pendingDrafts: LiveDraftActivity[] = [];
-
-              for (const item of parsed.slice(0, 20)) {
-                const text = cleanString(item.text, 400);
-                if (!text) continue;
-
-                const resolved = resolveExtractedDraftOwner(item.memberId, members);
-                const category =
-                  item.category === 'completed' || item.category === 'blocker'
-                    ? item.category
-                    : 'plan';
-
-                pendingDrafts.push({
-                  id: `ld-${crypto.randomUUID().slice(0, 8)}`,
-                  divisionId,
-                  sessionId: targetSessionId,
-                  memberId: resolved.memberId,
-                  needsConfirmation: resolved.needsConfirmation,
-                  category,
-                  text,
-                  selected: resolved.selected,
-                  source: 'ai-extract',
-                });
-              }
-
-              return store.transact((draft) => {
-                draft.liveDrafts.push(...pendingDrafts);
-                return {
-                  commit: true,
-                  value: { extracted: pendingDrafts, workspace: draft },
-                };
-              });
-            } catch (err) {
-              if (err instanceof WorkspaceRecoveryError) {
-                throw err;
-              }
-              set.status = 500;
-              return {
-                error: extractErrorMessage(err, 'Failed to extract standup items.'),
-              };
-            }
+          AI_EXTRACT_ROUTE,
+          { body: AiExtractSchema },
+          async ({ request, body, set }) => {
+            if (partialDeps?.proxyAiWrite) return partialDeps.proxyAiWrite(request, AI_EXTRACT_PATH, body);
+            const result = await extractStandup(store, gemini, body);
+            set.status = result.status;
+            return result.body;
           }
         )
-
         .post(
-          '/ai/transcribe',
-          {
-            body: t.Object({
-              audioBase64: t.String(),
-              mimeType: t.String(),
-            }),
-          },
-          async ({ body, set }) => {
-            const audioBase64 = cleanString(body.audioBase64, 18_500_000);
-            const mimeType = cleanString(body.mimeType, 60).toLowerCase();
-
-            if (!audioBase64) {
-              set.status = 400;
-              return { error: 'Audio data is required.' };
-            }
-            if (audioBase64.length > 18_000_000) {
-              set.status = 413;
-              return { error: 'Audio file is too large (max ~12MB).' };
-            }
-            const normalizedMime = mimeType.split(';')[0].trim();
-            if (!ALLOWED_AUDIO_MIMES.has(normalizedMime)) {
-              set.status = 400;
-              return {
-                error: 'Unsupported audio format. Upload MP3, WAV, WEBM, OGG, or M4A.',
-              };
-            }
-
-            try {
-              return await gemini.transcribeAudio({
-                audioBase64,
-                mimeType: normalizedMime,
-              });
-            } catch (err) {
-              set.status = 500;
-              return {
-                error: extractErrorMessage(err, 'Failed to transcribe audio file.'),
-              };
-            }
+          AI_TRANSCRIBE_ROUTE,
+          { body: AiTranscribeSchema },
+          async ({ request, body, set }) => {
+            if (partialDeps?.proxyAiWrite) return partialDeps.proxyAiWrite(request, AI_TRANSCRIBE_PATH, body);
+            const result = await transcribeAudio(gemini, body);
+            set.status = result.status;
+            return result.body;
           }
         )
 
