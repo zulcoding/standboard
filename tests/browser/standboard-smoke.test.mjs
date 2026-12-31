@@ -151,6 +151,67 @@ test('mobile navigation works and recovery state can retry into the workspace', 
   await title(p, 'Tasks').waitFor();
 }, { width: 390, height: 844 }));
 
+test('dictation retains late finals across a delayed room post and stop drain', async () => usePage(async p => {
+  await p.addInitScript(() => {
+    navigator.mediaDevices.getUserMedia = async () => new AudioContext().createMediaStreamDestination().stream;
+  });
+  const first = 'Synthetic first final';
+  const tail = 'second final third final';
+  let socket;
+  let ends = 0;
+  await p.routeWebSocket('**/ws/live-transcribe*', ws => {
+    socket = ws;
+    ws.onMessage(message => {
+      if (!JSON.parse(message).audioStreamEnd) return;
+      ends++;
+      ws.send(JSON.stringify({ type: 'final', text: 'second final' }));
+    });
+    ws.send(JSON.stringify({ type: 'ready' }));
+    ws.send(JSON.stringify({ type: 'final', text: first }));
+  });
+  const posts = [];
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  await p.route('**/api/live/messages', async route => {
+    posts.push(route.request().postDataJSON().text);
+    await pending;
+    await route.continue();
+  });
+  await start(p);
+  await nav(p, /^Standup Live/, 'Standup Live');
+  await p.clock.install();
+  await p.clock.pauseAt(new Date(Date.now() + 1000));
+  await button(p, 'Live Dictation').click();
+  const post = button(p, /^(Post to Room|Posting\.\.\.)$/);
+  try {
+    const requested = p.waitForRequest('**/api/live/messages');
+    await post.click();
+    await requested;
+    const lockedWhileSaving = await post.isDisabled();
+    await button(p, 'Stop Dictation').click();
+    await mainText(p, `${first} second final`).waitFor();
+    await p.clock.fastForward(850);
+    socket.send(JSON.stringify({ type: 'final', text: 'third final' }));
+    await mainText(p, `${first} ${tail}`).waitFor();
+    release();
+    await mainText(p, first).waitFor();
+    assert.equal(await mainText(p, tail).count(), 1, 'Only the submitted snapshot should be cleared');
+    assert.ok(lockedWhileSaving, 'Cannot submit the same snapshot twice');
+    assert.ok(await post.isDisabled(), 'Cannot post before the socket finishes draining');
+    assert.equal(ends, 1);
+    await socket.close();
+    const saved = p.waitForResponse('**/api/live/messages');
+    await post.click();
+    await post.waitFor({ state: 'hidden' });
+    assert.deepEqual(posts, [first, tail]);
+    const { workspace } = await (await saved).json();
+    const texts = workspace.liveMessages.map(message => message.text);
+    assert.deepEqual(texts.filter(text => posts.includes(text)), [first, tail]);
+  } finally {
+    release();
+  }
+}));
+
 test('switching sessions drops a delayed voice-note result instead of publishing it', async () => usePage(async p => {
   await start(p);
   await nav(p, /^Standup Live/, 'Standup Live');

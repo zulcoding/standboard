@@ -38,6 +38,12 @@ import {
   Pcm24kPlayer,
 } from '../utils/audioPcm';
 import {
+  flushTranscriptionBeforeClose,
+  formatInterviewTranscript,
+  liveTranscriptReducer,
+  type LiveTranscriptTurn,
+} from '../utils/liveTranscriptReducer';
+import {
   connectLiveInterviewSocket,
   connectLiveTranscribeSocket,
   workspaceApi,
@@ -192,9 +198,7 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
     'idle' | 'connecting' | 'live' | 'error'
   >('idle');
   const [interviewError, setInterviewError] = useState<string | null>(null);
-  const [interviewTurns, setInterviewTurns] = useState<
-    Array<{ id: string; speaker: 'You' | 'StandBoard AI'; text: string }>
-  >([]);
+  const [interviewTurns, setInterviewTurns] = useState<LiveTranscriptTurn[]>([]);
 
   const interviewWsRef = useRef<LiveInterviewEdenSocket | null>(null);
   const interviewAudioCtxRef = useRef<AudioContext | null>(null);
@@ -209,12 +213,16 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
   // 2. Live Mic Transcription (gemini-3.5-transcribe-live via /ws/live-transcribe)
   // =========================================================================
   const [transcribeStatus, setTranscribeStatus] = useState<
-    'idle' | 'connecting' | 'listening' | 'error'
+    'idle' | 'connecting' | 'listening' | 'draining' | 'error'
   >('idle');
   const [transcribeError, setTranscribeError] = useState<string | null>(null);
   const [interimTranscript, setInterimTranscript] = useState('');
   const [finalTranscript, setFinalTranscript] = useState('');
+  const [savingTranscript, setSavingTranscript] = useState(false);
+  const [postError, setPostError] = useState<string | null>(null);
+  const transcriptPostPending = useRef(false);
 
+  const transcribeCloseWaiterRef = useRef<(() => void) | null>(null);
   const transcribeWsRef = useRef<LiveTranscribeEdenSocket | null>(null);
   const transcribeAudioCtxRef = useRef<AudioContext | null>(null);
   const transcribeStreamRef = useRef<MediaStream | null>(null);
@@ -263,15 +271,8 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
     setInterviewStatus('idle');
   };
 
-  const cleanupTranscribeResources = () => {
-    transcriptionGeneration.current += 1;
+  const stopTranscribeCapture = () => {
     transcribeActiveRef.current = false;
-    try {
-      transcribeWsRef.current?.close();
-    } catch {
-      // ignore
-    }
-    transcribeWsRef.current = null;
     try {
       transcribeStreamRef.current?.getTracks().forEach((t) => t.stop());
     } catch {
@@ -286,10 +287,45 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
     transcribeAudioCtxRef.current = null;
   };
 
-  const stopLiveTranscription = () => {
+  const cleanupTranscribeResources = () => {
+    transcriptionGeneration.current += 1;
+    stopTranscribeCapture();
+    transcribeCloseWaiterRef.current?.();
+    transcribeCloseWaiterRef.current = null;
+    try {
+      transcribeWsRef.current?.close();
+    } catch {
+      // ignore
+    }
+    transcribeWsRef.current = null;
+  };
+
+  const finishLiveTranscription = () => {
     cleanupTranscribeResources();
     setTranscribeStatus('idle');
     setInterimTranscript('');
+  };
+
+  const stopLiveTranscription = async () => {
+    if (transcribeCloseWaiterRef.current) return;
+    const socket = transcribeWsRef.current;
+    if (!socket || !transcribeActiveRef.current || socket.ws.readyState !== WebSocket.OPEN) {
+      finishLiveTranscription();
+      return;
+    }
+    setTranscribeStatus('draining');
+    stopTranscribeCapture();
+    const waitForClose = new Promise<void>((resolve) => {
+      transcribeCloseWaiterRef.current = resolve;
+    });
+    try {
+      await flushTranscriptionBeforeClose({
+        sendAudioStreamEnd: () => socket.send({ audioStreamEnd: true }),
+        waitForClose,
+      });
+    } finally {
+      if (transcribeWsRef.current === socket) finishLiveTranscription();
+    }
   };
 
   useEffect(() => {
@@ -384,20 +420,23 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
             player.enqueue(data.audio);
           } else if (data.type === 'interrupted') {
             player.interrupt();
+            setInterviewTurns((prev) =>
+              liveTranscriptReducer(prev, { type: 'interrupted' })
+            );
           } else if (data.type === 'inputTranscript' && data.text) {
-            setInterviewTurns((prev) => [
-              ...prev,
-              { id: `u-${Date.now()}-${Math.random()}`, speaker: 'You', text: data.text! },
-            ]);
+            const text = data.text;
+            setInterviewTurns((prev) =>
+              liveTranscriptReducer(prev, { type: 'inputTranscript', text })
+            );
           } else if (data.type === 'outputTranscript' && data.text) {
-            setInterviewTurns((prev) => [
-              ...prev,
-              {
-                id: `a-${Date.now()}-${Math.random()}`,
-                speaker: 'StandBoard AI',
-                text: data.text!,
-              },
-            ]);
+            const text = data.text;
+            setInterviewTurns((prev) =>
+              liveTranscriptReducer(prev, { type: 'outputTranscript', text })
+            );
+          } else if (data.type === 'turnComplete') {
+            setInterviewTurns((prev) =>
+              liveTranscriptReducer(prev, { type: 'turnComplete' })
+            );
           } else if (data.type === 'error') {
             hadServerError = true;
             setInterviewError(data.error || 'Voice interview connection error.');
@@ -452,14 +491,9 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
   };
 
   const saveInterviewToRoom = async () => {
-    const userSummary = interviewTurns
-      .filter((t) => t.speaker === 'You')
-      .map((t) => t.text)
-      .join(' ')
-      .trim();
-    const combined =
-      userSummary ||
-      interviewTurns.map((t) => `${t.speaker}: ${t.text}`).join(' ').trim();
+    // Keep AI questions paired with user answers; filtering to user-only
+    // turns loses the context short answers refer to.
+    const combined = formatInterviewTranscript(interviewTurns);
     if (!combined || !activeMember) return;
     await onPostMessage({
       speakerId: activeMember.id,
@@ -538,7 +572,7 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
             setTranscribeStatus('error');
           } else if (data.type === 'closed') {
             if (!hadServerError) {
-              stopLiveTranscription();
+              finishLiveTranscription();
             }
           }
         } catch {
@@ -560,8 +594,8 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
 
       socket.on('close', () => {
         if (!isCurrent() || transcribeWsRef.current !== socket) return;
-        if (!hadServerError && transcribeActiveRef.current) {
-          stopLiveTranscription();
+        if (!hadServerError && (transcribeActiveRef.current || transcribeCloseWaiterRef.current)) {
+          finishLiveTranscription();
         } else if (
           !hadServerError &&
           !transcribeActiveRef.current &&
@@ -626,13 +660,27 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
   const handleAppendTranscriptToRoom = async () => {
     const text = finalTranscript.trim();
     if (!text || !activeMember) return;
-    await onPostMessage({
-      speakerId: activeMember.id,
-      speakerName: `${activeMember.name} (Transcript)`,
-      role: 'transcript',
-      text,
-    });
-    setFinalTranscript('');
+    if (transcribeCloseWaiterRef.current || transcriptPostPending.current) return;
+    transcriptPostPending.current = true;
+    setSavingTranscript(true);
+    setPostError(null);
+    try {
+      await onPostMessage({
+        speakerId: activeMember.id,
+        speakerName: `${activeMember.name} (Transcript)`,
+        role: 'transcript',
+        text,
+      });
+      setFinalTranscript((current) => {
+        const buffer = current.trimStart();
+        return buffer.startsWith(text) ? buffer.slice(text.length).trimStart() : current;
+      });
+    } catch {
+      setPostError('Could not post transcript to the room. Please try again.');
+    } finally {
+      transcriptPostPending.current = false;
+      setSavingTranscript(false);
+    }
   };
 
   const handleSendRoomMessage = async (e: React.FormEvent) => {
@@ -1253,14 +1301,15 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
               Conversation & Audio Transcription
             </h2>
             <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center">
-              {transcribeStatus === 'listening' ? (
+              {transcribeStatus === 'listening' || transcribeStatus === 'draining' ? (
                 <button
                   type="button"
                   onClick={stopLiveTranscription}
+                  disabled={transcribeStatus === 'draining'}
                   className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-xl bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-700 whitespace-nowrap shrink-0"
                 >
                   <MicOff className="h-3.5 w-3.5" />
-                  Stop Dictation
+                  {transcribeStatus === 'draining' ? 'Finishing dictation...' : 'Stop Dictation'}
                 </button>
               ) : (
                 <button
@@ -1300,12 +1349,12 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
             </div>
           </div>
 
-          {(transcribeError || uploadError) && (
+          {(transcribeError || uploadError || postError) && (
             <div
               role="alert"
               className="mx-5 mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2 text-xs text-red-700"
             >
-              <span>{transcribeError || uploadError}</span>
+              <span>{transcribeError || uploadError || postError}</span>
               {transcribeError && !googleUser && (
                 <button
                   type="button"
@@ -1333,9 +1382,11 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
                   <button
                     type="button"
                     onClick={() => void handleAppendTranscriptToRoom()}
-                    className="rounded-lg bg-[#0B6B53] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#085441]"
+                    disabled={transcribeStatus === 'draining' || savingTranscript}
+                    aria-busy={savingTranscript}
+                    className="rounded-lg bg-[#0B6B53] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#085441] disabled:opacity-50"
                   >
-                    Post to Room
+                    {savingTranscript ? 'Posting...' : 'Post to Room'}
                   </button>
                 )}
               </div>
