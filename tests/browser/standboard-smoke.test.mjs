@@ -151,55 +151,6 @@ test('mobile navigation works and recovery state can retry into the workspace', 
   await title(p, 'Tasks').waitFor();
 }, { width: 390, height: 844 }));
 
-for (const [mode, startLabel, liveLabel] of [
-  ['transcribe', 'Live Dictation', 'Stop Dictation'],
-  ['interview', 'Start AI Voice Interview', 'End Voice Interview'],
-]) {
-  test(`live ${mode} waits for audio readiness before wiring capture`, async () => usePage(async p => {
-    await p.addInitScript(() => {
-      window.resumeAudio = {};
-      window.captureStarted = false;
-      window.AudioContext = class {
-        state = 'suspended';
-        currentTime = 0;
-        destination = {};
-        constructor({ sampleRate }) {
-          this.sampleRate = sampleRate;
-        }
-        resume() {
-          return new Promise(resolve => {
-            window.resumeAudio[this.sampleRate] = () => {
-              this.state = 'running';
-              resolve();
-            };
-          });
-        }
-        createMediaStreamSource() {
-          window.captureStarted = true;
-          return { connect() {} };
-        }
-        createScriptProcessor() { return { connect() {} }; }
-        async close() { this.state = 'closed'; }
-      };
-      navigator.mediaDevices.getUserMedia = async () => new MediaStream();
-    });
-    await p.routeWebSocket(`**/ws/live-${mode}*`, ws => ws.send(JSON.stringify({ type: 'ready' })));
-    await start(p);
-    await nav(p, /^Standup Live/, 'Standup Live');
-    await button(p, startLabel).click();
-    await p.waitForFunction(() => typeof window.resumeAudio[16000] === 'function');
-    assert.equal(await p.evaluate(() => window.captureStarted), false);
-    await p.evaluate(() => window.resumeAudio[16000]());
-    if (mode === 'interview') {
-      await p.waitForFunction(() => typeof window.resumeAudio[24000] === 'function');
-      assert.equal(await p.evaluate(() => window.captureStarted), false);
-      await p.evaluate(() => window.resumeAudio[24000]());
-    }
-    await button(p, liveLabel).waitFor();
-    assert.equal(await p.evaluate(() => window.captureStarted), true);
-  }));
-}
-
 test('dictation retains late finals across a delayed room post and stop drain', async () => usePage(async p => {
   await p.addInitScript(() => {
     navigator.mediaDevices.getUserMedia = async () => new AudioContext().createMediaStreamDestination().stream;
@@ -294,3 +245,52 @@ test('switching sessions drops a delayed voice-note result instead of publishing
     permit();
   }
 }));
+
+for (const [mode, startLabel, liveLabel] of [
+  ['transcribe', 'Live Dictation', 'Stop Dictation'],
+  ['interview', 'Start AI Voice Interview', 'End Voice Interview'],
+]) {
+  test(`live ${mode} waits for audio readiness before wiring capture`, async () => usePage(async p => {
+    await p.addInitScript(() => {
+      window.resumeAudio = {};
+      window.captureStarted = false;
+      window.AudioContext = class {
+        state = 'suspended';
+        currentTime = 0;
+        destination = {};
+        constructor({ sampleRate }) {
+          this.sampleRate = sampleRate;
+        }
+        resume() {
+          return new Promise(resolve => {
+            window.resumeAudio[this.sampleRate] = () => {
+              this.state = 'running';
+              resolve();
+            };
+          });
+        }
+        createMediaStreamSource() {
+          window.captureStarted = true;
+          return { connect() {} };
+        }
+        createScriptProcessor() { return { connect() {} }; }
+        async close() { this.state = 'closed'; }
+      };
+      navigator.mediaDevices.getUserMedia = async () => new MediaStream();
+    });
+    await p.routeWebSocket(`**/ws/live-${mode}*`, ws => ws.send(JSON.stringify({ type: 'ready' })));
+    await start(p);
+    await nav(p, /^Standup Live/, 'Standup Live');
+    await button(p, startLabel).click();
+    await p.waitForFunction(() => typeof window.resumeAudio[16000] === 'function');
+    assert.equal(await p.evaluate(() => window.captureStarted), false);
+    await p.evaluate(() => window.resumeAudio[16000]());
+    if (mode === 'interview') {
+      await p.waitForFunction(() => typeof window.resumeAudio[24000] === 'function');
+      assert.equal(await p.evaluate(() => window.captureStarted), false);
+      await p.evaluate(() => window.resumeAudio[24000]());
+    }
+    await button(p, liveLabel).waitFor();
+    assert.equal(await p.evaluate(() => window.captureStarted), true);
+  }));
+}
