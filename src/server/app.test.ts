@@ -905,6 +905,31 @@ describe('RFC #8: Live Board isolation, atomic store failure protection, and AI 
     expect(store.getState().liveMessages.at(-1)?.sessionId).toBe('session-engineering-default');
   });
 
+  test('live messages preserve the full trimmed text at the limit and reject oversized text without writing', async () => {
+    const store = createMemoryWorkspaceStore();
+    const app = createStandBoardApp({ store, gemini: createStubGeminiService() });
+    const post = (text: string) => app.handle(new Request('http://localhost/api/live/messages', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ divisionId: 'engineering', speakerId: 'm-marcus', text: ` \n${text}\t ` }),
+    }));
+    const marker = 'UNIQUE-TAIL';
+    const withTail = (length: number) => 'x'.repeat(length - marker.length) + marker;
+    for (const length of [1499, 1500]) {
+      const text = withTail(length);
+      const res = await post(text);
+      expect(res.status).toBe(201);
+      expect(store.getState().liveMessages.at(-1)?.text).toBe(text);
+    }
+    const before = structuredClone(store.getState());
+    for (const length of [1501, 1612]) {
+      const res = await post(withTail(length));
+      expect(res.status).toBe(400);
+      expect((await res.json() as { error: string }).error).toMatch(/1,500 characters.*shorten or split/i);
+      expect(store.getState()).toEqual(before);
+    }
+  });
+
   test('isolates Live Board messages, AI extraction, and publishing across divisions, concurrent sessions, and legacy drafts', async () => {
     const seed = createSeedWorkspace();
     // Add a legacy draft with no divisionId or sessionId and clear default drafts for clean assertion

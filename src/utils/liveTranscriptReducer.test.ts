@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  consumeInterviewSnapshot,
   flushTranscriptionBeforeClose,
   formatInterviewTranscript,
   liveTranscriptReducer,
@@ -73,6 +74,25 @@ test('saved transcript keeps the AI question paired with the user answer', () =>
     formatInterviewTranscript(turns),
     'StandBoard AI: Masih ada blocker di auth?\nYou: Iya, masih 401'
   );
+});
+
+test('consuming a snapshot retains late fragments and turns without reusing their IDs', () => {
+  const submitted = run([
+    { type: 'outputTranscript', text: 'Any blockers?' },
+    { type: 'inputTranscript', text: 'No' },
+  ]);
+  const lateEvents: LiveTranscriptEvent[] = [
+    { type: 'inputTranscript', text: ' blockers today' },
+    { type: 'outputTranscript', text: 'What is next?' },
+  ];
+  const current = lateEvents.reduce(liveTranscriptReducer, submitted);
+  const remaining = consumeInterviewSnapshot(current, submitted);
+  assert.equal(formatInterviewTranscript(remaining), 'You: blockers today\nStandBoard AI: What is next?');
+  assert.equal(remaining[0].complete, true);
+  assert.equal(remaining[1], current[2]);
+  const next = liveTranscriptReducer(remaining, { type: 'inputTranscript', text: 'Ship the fix.' });
+  assert.equal(new Set(next.map(turn => turn.id)).size, next.length);
+  assert.deepEqual(consumeInterviewSnapshot(submitted, submitted), []);
 });
 
 test('empty chunks and stray turnComplete/interrupted are no-ops', () => {

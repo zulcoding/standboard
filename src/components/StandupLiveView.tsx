@@ -30,6 +30,7 @@ import {
   formatLongDate,
   getActiveDivisionMembers,
   isValidMeetUrl,
+  LIVE_ROOM_MESSAGE_MAX_LENGTH,
   type InterviewLanguage,
 } from '../utils/standupLogic';
 import {
@@ -38,6 +39,7 @@ import {
   Pcm24kPlayer,
 } from '../utils/audioPcm';
 import {
+  consumeInterviewSnapshot,
   flushTranscriptionBeforeClose,
   formatInterviewTranscript,
   liveTranscriptReducer,
@@ -52,6 +54,8 @@ import {
 } from '../services/workspaceApi';
 import { getGoogleIdToken } from '../services/googleAuth';
 import { GoogleSignInButton } from './GoogleSignInButton';
+
+const TRANSCRIPT_TOO_LONG = `Room messages are limited to ${LIVE_ROOM_MESSAGE_MAX_LENGTH.toLocaleString('en-US')} characters. Your transcript is still here; copy it and post it in smaller parts.`;
 
 interface StandupLiveViewProps {
   division: Division;
@@ -162,6 +166,7 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
   // Room text composer
   const [composerText, setComposerText] = useState('');
   const [sendingMsg, setSendingMsg] = useState(false);
+  const [composerError, setComposerError] = useState<string | null>(null);
   const feedContainerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -199,6 +204,9 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
   >('idle');
   const [interviewError, setInterviewError] = useState<string | null>(null);
   const [interviewTurns, setInterviewTurns] = useState<LiveTranscriptTurn[]>([]);
+  const [savingInterview, setSavingInterview] = useState(false);
+  const [interviewPostError, setInterviewPostError] = useState<string | null>(null);
+  const interviewPostPending = useRef(false);
 
   const interviewWsRef = useRef<LiveInterviewEdenSocket | null>(null);
   const interviewAudioCtxRef = useRef<AudioContext | null>(null);
@@ -342,10 +350,12 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
   }, []);
 
   const startVoiceInterview = async () => {
+    if (interviewPostPending.current) return;
     stopLiveTranscription();
     const generation = ++interviewGeneration.current;
     const isCurrent = () => sessionMounted.current && interviewGeneration.current === generation;
     setInterviewError(null);
+    setInterviewPostError(null);
     setInterviewStatus('connecting');
     setInterviewTurns([]);
 
@@ -491,17 +501,32 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
   };
 
   const saveInterviewToRoom = async () => {
-    // Keep AI questions paired with user answers; filtering to user-only
-    // turns loses the context short answers refer to.
-    const combined = formatInterviewTranscript(interviewTurns);
-    if (!combined || !activeMember) return;
-    await onPostMessage({
-      speakerId: activeMember.id,
-      speakerName: activeMember.name,
-      role: 'member',
-      text: combined,
-    });
-    setInterviewTurns([]);
+    if (interviewPostPending.current || interviewStatus === 'connecting' || !activeMember) return;
+    // Keep AI questions paired with user answers for context.
+    const submitted = interviewTurns;
+    const text = formatInterviewTranscript(submitted);
+    if (!text) return;
+    if (text.length > LIVE_ROOM_MESSAGE_MAX_LENGTH) {
+      setInterviewPostError(TRANSCRIPT_TOO_LONG);
+      return;
+    }
+    interviewPostPending.current = true;
+    setSavingInterview(true);
+    setInterviewPostError(null);
+    try {
+      await onPostMessage({
+        speakerId: activeMember.id,
+        speakerName: activeMember.name,
+        role: 'member',
+        text,
+      });
+      setInterviewTurns((current) => consumeInterviewSnapshot(current, submitted));
+    } catch {
+      setInterviewPostError('Could not post the interview to the room. Please try again.');
+    } finally {
+      interviewPostPending.current = false;
+      setSavingInterview(false);
+    }
   };
 
   const startLiveTranscription = async () => {
@@ -661,6 +686,10 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
     const text = finalTranscript.trim();
     if (!text || !activeMember) return;
     if (transcribeCloseWaiterRef.current || transcriptPostPending.current) return;
+    if (text.length > LIVE_ROOM_MESSAGE_MAX_LENGTH) {
+      setPostError(TRANSCRIPT_TOO_LONG);
+      return;
+    }
     transcriptPostPending.current = true;
     setSavingTranscript(true);
     setPostError(null);
@@ -687,6 +716,7 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
     e.preventDefault();
     if (!composerText.trim() || !activeMember) return;
     setSendingMsg(true);
+    setComposerError(null);
     try {
       await onPostMessage({
         speakerId: activeMember.id,
@@ -695,6 +725,8 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
         text: composerText.trim(),
       });
       setComposerText('');
+    } catch (err) {
+      setComposerError(err instanceof Error ? err.message : 'Could not post to the room. Please try again.');
     } finally {
       setSendingMsg(false);
     }
@@ -1226,6 +1258,12 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
             </div>
           )}
 
+          {interviewPostError && (
+            <div role="alert" className="mt-3 rounded-xl border border-red-300/40 bg-red-950/50 px-3.5 py-2 text-xs text-red-100">
+              {interviewPostError}
+            </div>
+          )}
+
           <div className="mt-4 flex flex-col items-stretch gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:gap-3">
             {interviewStatus === 'live' ? (
               <button
@@ -1240,7 +1278,7 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
               <button
                 type="button"
                 onClick={() => void startVoiceInterview()}
-                disabled={interviewStatus === 'connecting'}
+                disabled={interviewStatus === 'connecting' || savingInterview}
                 className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl bg-white px-4 py-2.5 text-xs font-semibold text-[#134E3E] hover:bg-emerald-50 disabled:opacity-60 whitespace-nowrap shrink-0"
               >
                 {interviewStatus === 'connecting' ? (
@@ -1266,9 +1304,11 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
               <button
                 type="button"
                 onClick={() => void saveInterviewToRoom()}
-                className="min-h-[42px] rounded-xl border border-white/25 bg-white/10 px-3.5 py-2 text-xs font-semibold text-white hover:bg-white/20 whitespace-nowrap shrink-0 sm:ml-auto"
+                disabled={savingInterview || interviewStatus === 'connecting'}
+                aria-busy={savingInterview}
+                className="min-h-[42px] rounded-xl border border-white/25 bg-white/10 px-3.5 py-2 text-xs font-semibold text-white hover:bg-white/20 disabled:opacity-60 whitespace-nowrap shrink-0 sm:ml-auto"
               >
-                Send Interview to Room Transcript
+                {savingInterview ? 'Posting...' : 'Send Interview to Room Transcript'}
               </button>
             )}
           </div>
@@ -1349,12 +1389,12 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
             </div>
           </div>
 
-          {(transcribeError || uploadError || postError) && (
+          {(transcribeError || uploadError) && (
             <div
               role="alert"
               className="mx-5 mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2 text-xs text-red-700"
             >
-              <span>{transcribeError || uploadError || postError}</span>
+              <span>{transcribeError || uploadError}</span>
               {transcribeError && !googleUser && (
                 <button
                   type="button"
@@ -1365,6 +1405,12 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
                   {googleAuthBusy ? 'Connecting...' : 'Sign in with Google'}
                 </button>
               )}
+            </div>
+          )}
+
+          {postError && (
+            <div role="alert" className="mx-5 mt-3 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2 text-xs text-red-700">
+              {postError}
             </div>
           )}
 
@@ -1433,6 +1479,9 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
           </div>
 
           {/* Room Message Composer */}
+          {composerError && (
+            <div role="alert" className="mx-5 my-3 text-xs text-red-700">{composerError}</div>
+          )}
           <form
             onSubmit={(e) => void handleSendRoomMessage(e)}
             className="flex items-center gap-2 border-t border-[#F0EFEA] p-3 sm:p-4"
