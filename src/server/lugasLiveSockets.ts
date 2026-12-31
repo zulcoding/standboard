@@ -1,4 +1,5 @@
 import { TypeBoxValidator } from 'elysia';
+import { defaultWSParse } from 'elysia/ws';
 import { guard, websocket } from 'lugas';
 import type { GeminiService } from './geminiService';
 import { STANDBOARD_JSON } from './health';
@@ -42,12 +43,7 @@ export function createLugasLiveSockets(gemini: GeminiService, verifyWsAuth: WsAu
           return;
         }
 
-        let body: unknown;
-        if (typeof frame === 'string') {
-          try {
-            body = JSON.parse(frame);
-          } catch {}
-        }
+        const body = typeof frame === 'string' ? defaultWSParse(frame) : undefined;
         const validator = kind === 'interview' ? interviewBody : transcribeBody;
         const input = body as LiveTextInput;
         if (validator.Check(input)) {

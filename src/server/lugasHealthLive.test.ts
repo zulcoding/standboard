@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { createClient } from 'lugas/client';
 import type { AppContract } from 'lugas';
 import {
-  createFixtureVerifier, createMockLiveProvider, FIXTURE_MODEL, FIXTURE_ORIGIN, FIXTURE_TOKEN,
+  assertSessionIsolation, createFixtureVerifier, createMockLiveProvider, FIXTURE_MODEL, FIXTURE_ORIGIN, FIXTURE_TOKEN,
   openFixtureSocket, waitFor,
 } from '../../tests/qa/live-ws-fixture';
 import { createStandBoardApp, getLiveSessionTracker } from './app';
@@ -240,6 +240,44 @@ for (const mode of modes) {
     } finally { await fixture.stop(); }
   });
 
+  for (const { label, route, body, expected } of [
+    { label: 'interview audio', route: LIVE_INTERVIEW_PATH, body: { audio: 'Ag==' }, expected: { audio: { ...audioInput.audio, data: 'Ag==' } } },
+    { label: 'interview text', route: LIVE_INTERVIEW_PATH, body: { text: 'fixture text' }, expected: { text: 'fixture text' } },
+    { label: 'transcribe EOF after PCM', route: LIVE_TRANSCRIBE_PATH, body: { audioStreamEnd: true }, expected: { audioStreamEnd: true } },
+  ] as const) {
+    test(`${mode}: rejects leading-space ${label} without forwarding, accepts compact JSON`, async () => {
+      const mock = createMockLiveProvider();
+      const fixture = startMode(mode, mock.gemini);
+      const client = openFixtureSocket(fixture.origin, route);
+      try {
+        await client.ready();
+        const session = mock.opened[0];
+        const priorCalls = route === LIVE_TRANSCRIBE_PATH ? [audioInput] : [];
+        if (priorCalls.length) {
+          client.send({ audio });
+          await waitFor(() => session.calls.length > 0, 'PCM before EOF');
+        }
+        client.socket.send(` ${JSON.stringify(body)}`);
+        await waitFor(() => client.frames.length >= 2, 'leading-space validation response');
+        expect(client.json().slice(1)).toEqual([{ error: native ? 'Invalid request payload.' : 'Invalid root: must be object' }]);
+        expect(session.calls).toEqual(priorCalls);
+
+        client.send(body);
+        await waitFor(() => session.calls.length > priorCalls.length, 'compact JSON accepted');
+        expect(session.calls).toEqual([...priorCalls, expected]);
+        expect(client.socket.readyState).toBe(WebSocket.OPEN);
+      } finally { await fixture.stop(); }
+    });
+  }
+
+  test(`${mode}: eight concurrent sessions retain input and callback identity`, async () => {
+    const mock = createMockLiveProvider();
+    const fixture = startMode(mode, mock.gemini);
+    try {
+      await assertSessionIsolation({ ...fixture, mock });
+    } finally { await fixture.stop(); }
+  });
+
   for (const route of routes) {
     test(`${mode}: ${route} terminate pending/ready, reconnect, error/close and late audio`, async () => {
       const mock = createMockLiveProvider();
@@ -341,29 +379,39 @@ test('explicit Lugas endpoint is not proxied or retried on public Elysia', async
   }
 });
 
-test('native Lugas opt-in binary PCM is byte-exact; transcription remains text-only downstream', async () => {
+test('native Lugas opt-in binary PCM: empty and small frame boundaries; transcription downstream is text-only', async () => {
   const mock = createMockLiveProvider();
   const fixture = startMode(modes[2], mock.gemini);
   const interview = openFixtureSocket(fixture.origin, LIVE_INTERVIEW_PATH, { audioFormat: 'binary' });
   const transcribe = openFixtureSocket(fixture.origin, LIVE_TRANSCRIBE_PATH, { audioFormat: 'binary' });
   try {
     await Promise.all([interview.ready(), transcribe.ready()]);
-    interview.socket.send(pcm);
-    transcribe.socket.send(pcm);
-    transcribe.send({ audioStreamEnd: true });
-    await waitFor(() => mock.opened.reduce((total, session) => total + session.calls.length, 0) === 3, 'binary inputs');
-    for (const session of mock.opened) {
-      expect(session.calls).toEqual(session.kind === 'interview' ? [audioInput] : [audioInput, { audioStreamEnd: true }]);
-      expect(Buffer.from(session.calls[0].audio!.data, 'base64')).toEqual(Buffer.from(pcm));
+    const samples = [Buffer.alloc(0), ...[1, 3, 8, 125, 126].map((size) =>
+      Buffer.from(Uint8Array.from({ length: size }, (_, index) => pcm[(index + 1) % pcm.length])))];
+    const nonEmpty = samples.slice(1);
+    for (const sample of samples) {
+      interview.socket.send(sample);
+      transcribe.socket.send(sample);
     }
-    mock.interviews[0].onAudio(audio);
+    transcribe.send({ audioStreamEnd: true });
+    await waitFor(() => mock.opened.reduce((total, session) => total + session.calls.length, 0) >= nonEmpty.length * 2 + 1, 'binary inputs and EOF');
+    for (const session of mock.opened) {
+      const inputs = nonEmpty.map((sample) => ({ audio: { ...audioInput.audio, data: sample.toString('base64') } }));
+      expect(session.calls).toEqual(session.kind === 'interview' ? inputs : [...inputs, { audioStreamEnd: true }]);
+      expect(session.calls.slice(0, nonEmpty.length).map((call) => Buffer.from(call.audio!.data, 'base64'))).toEqual(nonEmpty);
+    }
+    for (const sample of samples) mock.interviews[0].onAudio(sample.toString('base64'));
     mock.interviews[0].onTurnComplete();
     mock.transcriptions[0].onFinal('binary input final');
-    await waitFor(() => interview.frames.length === 3 && transcribe.frames.length === 2, 'binary output');
-    expect(interview.frames[1]).toBeInstanceOf(ArrayBuffer);
-    expect(new Uint8Array(interview.frames[1] as ArrayBuffer)).toEqual(pcm);
-    expect(JSON.parse(String(interview.frames[2]))).toEqual({ type: 'turnComplete' });
-    expect(transcribe.json()[1]).toEqual({ type: 'final', text: 'binary input final' });
+    await waitFor(() => interview.frames.length >= samples.length + 2 && transcribe.frames.length >= 2, 'binary outputs and markers');
+    expect(interview.frames).toHaveLength(samples.length + 2);
+    for (const [index, sample] of samples.entries()) {
+      const frame = interview.frames[index + 1];
+      expect(frame).toBeInstanceOf(ArrayBuffer);
+      expect(Buffer.from(frame as ArrayBuffer)).toEqual(sample);
+    }
+    expect(JSON.parse(String(interview.frames.at(-1)))).toEqual({ type: 'turnComplete' });
+    expect(transcribe.json().slice(1)).toEqual([{ type: 'final', text: 'binary input final' }]);
     expect(fixture.tracker.activeCount()).toBe(2);
     expect(fixture.otherTracker!.activeCount()).toBe(0);
   } finally { await fixture.stop(); }
