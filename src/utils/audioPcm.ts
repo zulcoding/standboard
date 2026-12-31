@@ -1,3 +1,5 @@
+import { resumeAudioContext } from './liveAudio';
+
 /**
  * Manual 16-bit PCM encoding/decoding helpers for Gemini Live API:
  * - Mic capture input: 16kHz mono 16-bit little-endian PCM
@@ -48,19 +50,17 @@ export class Pcm24kPlayer {
   private nextStartTime = 0;
   private activeSources = new Set<AudioBufferSourceNode>();
 
-  public ensureContext(): AudioContext {
+  public async prepare(): Promise<void> {
     if (!this.ctx || this.ctx.state === 'closed') {
       this.ctx = new AudioContext({ sampleRate: 24000 });
       this.nextStartTime = this.ctx.currentTime;
     }
-    if (this.ctx.state === 'suspended') {
-      void this.ctx.resume();
-    }
-    return this.ctx;
+    await resumeAudioContext(this.ctx);
   }
 
-  public enqueue(base64Audio: string): void {
-    const ctx = this.ensureContext();
+  public enqueue(base64Audio: string): boolean {
+    const ctx = this.ctx;
+    if (!ctx || ctx.state !== 'running') return false;
     const buffer = base64Pcm16ToAudioBuffer(ctx, base64Audio, 24000);
     const source = ctx.createBufferSource();
     source.buffer = buffer;
@@ -74,6 +74,7 @@ export class Pcm24kPlayer {
     source.onended = () => {
       this.activeSources.delete(source);
     };
+    return true;
   }
 
   public interrupt(): void {
@@ -93,7 +94,7 @@ export class Pcm24kPlayer {
   public close(): void {
     this.interrupt();
     if (this.ctx && this.ctx.state !== 'closed') {
-      void this.ctx.close();
+      void this.ctx.close().catch(() => {});
     }
     this.ctx = null;
   }

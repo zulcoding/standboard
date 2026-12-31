@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { EventEmitter, once } from 'node:events';
 import { createRequire } from 'node:module';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
@@ -355,3 +356,160 @@ test('switching sessions drops a delayed voice-note result instead of publishing
     permit();
   }
 }));
+
+async function mockLiveAudio(page, mode) {
+  await page.addInitScript(() => {
+    window.liveAudio = { contexts: [], tracks: [], captureStarted: false };
+    window.AudioContext = class extends EventTarget {
+      state = 'suspended';
+      currentTime = 0;
+      destination = {};
+      finishResume = null;
+      constructor({ sampleRate }) {
+        super();
+        this.sampleRate = sampleRate;
+        this.addEventListener('statechange', event => this.onstatechange?.(event));
+        window.liveAudio.contexts.push(this);
+      }
+      changeState(state) {
+        this.state = state;
+        this.dispatchEvent(new Event('statechange'));
+      }
+      resume() {
+        return new Promise(resolve => {
+          this.finishResume = () => {
+            this.finishResume = null;
+            if (this.state !== 'closed') this.changeState('running');
+            resolve();
+          };
+        });
+      }
+      createMediaStreamSource() {
+        window.liveAudio.captureStarted = true;
+        return { connect() {} };
+      }
+      createScriptProcessor() { return { connect() {} }; }
+      async close() { this.changeState('closed'); }
+    };
+    navigator.mediaDevices.getUserMedia = async () => {
+      const track = { stopped: false, stop() { this.stopped = true; } };
+      window.liveAudio.tracks.push(track);
+      return { getTracks: () => [track] };
+    };
+  });
+
+  const connections = new EventEmitter();
+  await page.routeWebSocket(`**/ws/live-${mode}*`, ws => {
+    const events = new EventEmitter();
+    ws.onClose(() => events.emit('close'));
+    ws.onMessage(message => {
+      if (JSON.parse(message).audioStreamEnd) events.emit('drain');
+    });
+    connections.emit('connect', {
+      send: (type, payload) => ws.send(JSON.stringify({ type, ...payload })),
+      waitFor: event => once(events, event, { signal: AbortSignal.timeout(8000) }),
+    });
+  });
+
+  return () => once(connections, 'connect', { signal: AbortSignal.timeout(8000) }).then(([socket]) => socket);
+}
+
+const waitForResume = (page, sampleRate) => page.waitForFunction(
+  rate => typeof window.liveAudio.contexts.findLast(context => context.sampleRate === rate)?.finishResume === 'function',
+  sampleRate
+);
+const finishResume = (page, sampleRate) => page.evaluate(
+  rate => window.liveAudio.contexts.findLast(context => context.sampleRate === rate).finishResume(),
+  sampleRate
+);
+const interruptInput = page => page.evaluate(() =>
+  window.liveAudio.contexts.findLast(context => context.sampleRate === 16000).changeState('interrupted')
+);
+const audioResources = page => page.evaluate(() => ({
+  contexts: window.liveAudio.contexts.map(context => context.state),
+  tracks: window.liveAudio.tracks.map(track => track.stopped),
+}));
+
+for (const [mode, startLabel, liveLabel] of [
+  ['transcribe', 'Live Dictation', 'Stop Dictation'],
+  ['interview', 'Start AI Voice Interview', 'End Voice Interview'],
+]) {
+  const sampleRates = mode === 'interview' ? [16000, 24000] : [16000];
+  const closedContexts = sampleRates.map(() => 'closed');
+
+  async function connect(page, nextSocket, checkStartup = false) {
+    const connecting = nextSocket();
+    await button(page, startLabel).click();
+    for (const rate of sampleRates) {
+      await waitForResume(page, rate);
+      if (checkStartup) assert.equal(await page.evaluate(() => window.liveAudio.captureStarted), false);
+      await finishResume(page, rate);
+    }
+    return connecting;
+  }
+
+  test(`live ${mode} waits for audio readiness at startup and socket ready`, async () => usePage(async p => {
+    const nextSocket = await mockLiveAudio(p, mode);
+    await start(p);
+    await nav(p, /^Standup Live/, 'Standup Live');
+    const socket = await connect(p, nextSocket, true);
+    assert.equal(await p.evaluate(() => window.liveAudio.captureStarted), true);
+
+    await interruptInput(p);
+    socket.send('ready');
+    await waitForResume(p, 16000);
+    assert.equal(await button(p, liveLabel).count(), 0, 'Socket ready must not activate interrupted input');
+    await finishResume(p, 16000);
+    await button(p, liveLabel).waitFor();
+  }));
+
+  test(`live ${mode} cleans up stalled and interrupted input and can retry`, async () => usePage(async p => {
+    const nextSocket = await mockLiveAudio(p, mode);
+    await p.clock.install();
+    await start(p);
+    await nav(p, /^Standup Live/, 'Standup Live');
+    const alerts = p.getByRole('main').getByRole('alert');
+    const timeoutError = mainText(p, 'Audio startup timed out. Try starting the session again.');
+    const inputError = mainText(p, 'Microphone audio stopped. Try starting the session again.');
+
+    const stalledSocket = await connect(p, nextSocket);
+    await interruptInput(p);
+    stalledSocket.send('ready');
+    await waitForResume(p, 16000);
+    assert.equal(await button(p, liveLabel).count(), 0);
+    const stalledClosed = stalledSocket.waitFor('close');
+    await p.clock.fastForward(3001);
+    await timeoutError.waitFor();
+    await stalledClosed;
+    assert.deepEqual(await audioResources(p), { contexts: closedContexts, tracks: [true] });
+
+    const retrySocket = await connect(p, nextSocket);
+    retrySocket.send('ready');
+    await button(p, liveLabel).waitFor();
+    const retryClosed = retrySocket.waitFor('close');
+    await interruptInput(p);
+    await inputError.waitFor();
+    await retryClosed;
+    assert.equal(await button(p, liveLabel).count(), 0);
+    assert.deepEqual(await audioResources(p), { contexts: [...closedContexts, ...closedContexts], tracks: [true, true] });
+
+    const normalSocket = await connect(p, nextSocket);
+    normalSocket.send('ready');
+    await button(p, liveLabel).waitFor();
+    const normalClosed = normalSocket.waitFor('close');
+    const draining = mode === 'transcribe' ? normalSocket.waitFor('drain') : null;
+    await button(p, liveLabel).click();
+    if (draining) {
+      await draining;
+      normalSocket.send('ready');
+      normalSocket.send('final', { text: 'Synthetic drain final' });
+      await mainText(p, 'Synthetic drain final').waitFor();
+      await button(p, 'Finishing dictation...').waitFor();
+      assert.equal(await alerts.count(), 0);
+      normalSocket.send('closed');
+    }
+    await normalClosed;
+    await button(p, startLabel).waitFor();
+    assert.equal(await alerts.count(), 0, 'Intentional stop must not raise an error');
+  }));
+}
