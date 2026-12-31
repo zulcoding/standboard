@@ -1,6 +1,15 @@
 import { TypeBoxValidator, type AnySchema, type UnwrapSchema } from 'elysia';
 import { defineApp, json, route } from 'lugas';
 import { extractErrorMessage } from '../utils/standupLogic';
+import {
+  createLiveDrafts, createLiveSession, patchLiveDraft, postLiveMessage,
+  prepareLiveDrafts, prepareLiveMessage, prepareLivePublish, publishLiveDrafts,
+} from './liveRoomOperations';
+import {
+  LIVE_DRAFT_PATH, LIVE_DRAFTS_PATH, LIVE_MESSAGES_PATH, LIVE_PUBLISH_PATH, LIVE_SESSIONS_PATH,
+  LiveDraftCreateSchema, LiveDraftParamsSchema, LiveDraftPatchSchema, LiveMessageCreateSchema,
+  LivePublishSchema, LiveSessionCreateSchema, type LiveRoomWriteProxy,
+} from './liveRoomSchemas';
 import { prepareMeetSpace, prepareReminderUpdate, recordReminderSend, saveMeetSpace, saveReminder } from './reminderMeetOperations';
 import {
   MEET_SPACE_PATH, MeetSpaceCreateSchema, REMINDER_PATH, REMINDER_SEND_PATH,
@@ -58,6 +67,12 @@ const reminderParams = standardSchema(ReminderParamsSchema, 'Invalid division.')
 const reminderBody = standardSchema(ReminderUpdateSchema, 'Invalid reminder settings.');
 const reminderSendBody = standardSchema(ReminderSendSchema, 'Invalid reminder send request.');
 const meetSpaceBody = standardSchema(MeetSpaceCreateSchema, 'Invalid Meet space request.');
+const liveSessionBody = standardSchema(LiveSessionCreateSchema, 'Invalid live session request.');
+const liveMessageBody = standardSchema(LiveMessageCreateSchema, 'Invalid live message request.');
+const liveDraftCreateBody = standardSchema(LiveDraftCreateSchema, 'Invalid live draft request.');
+const liveDraftPatchBody = standardSchema(LiveDraftPatchSchema, 'Invalid live draft request.');
+const liveDraftParams = standardSchema(LiveDraftParamsSchema, 'Invalid live draft ID.');
+const livePublishBody = standardSchema(LivePublishSchema, 'Invalid live publish request.');
 
 function writeReply<Reply extends Response>(respond: () => Reply) {
   try {
@@ -170,6 +185,61 @@ export function createLugasSpikeApp(store: WorkspaceStore) {
           }),
         }),
       },
+      [LIVE_SESSIONS_PATH]: {
+        POST: route({
+          body: liveSessionBody,
+          budget: REENCODED_JSON_RELAY_BUDGET,
+          handler: ({ body }) => writeReply(() => json(201, createLiveSession(store, body).body)),
+        }),
+      },
+      [LIVE_MESSAGES_PATH]: {
+        POST: route({
+          body: liveMessageBody,
+          budget: REENCODED_JSON_RELAY_BUDGET,
+          handler: ({ body }) => writeReply(() => {
+            const prepared = prepareLiveMessage(body);
+            if (!prepared.ok) return json(400, { error: prepared.error });
+            const result = postLiveMessage(store, body, prepared.text);
+            return result.status === 201 ? json(201, result.body) : json(400, result.body);
+          }),
+        }),
+      },
+      [LIVE_DRAFTS_PATH]: {
+        POST: route({
+          body: liveDraftCreateBody,
+          budget: REENCODED_JSON_RELAY_BUDGET,
+          handler: ({ body }) => writeReply(() => {
+            const prepared = prepareLiveDrafts(body);
+            if (!prepared.ok) return json(400, { error: prepared.error });
+            const result = createLiveDrafts(store, prepared);
+            return result.status === 201 ? json(201, result.body) : json(400, result.body);
+          }),
+        }),
+      },
+      [LIVE_DRAFT_PATH]: {
+        PATCH: route({
+          params: liveDraftParams,
+          body: liveDraftPatchBody,
+          budget: REENCODED_JSON_RELAY_BUDGET,
+          handler: ({ body, params }) => writeReply(() => {
+            const result = patchLiveDraft(store, params.id, body);
+            if (result.status === 200) return json(200, result.body);
+            return result.status === 400 ? json(400, result.body) : json(404, result.body);
+          }),
+        }),
+      },
+      [LIVE_PUBLISH_PATH]: {
+        POST: route({
+          body: livePublishBody,
+          budget: REENCODED_JSON_RELAY_BUDGET,
+          handler: ({ body }) => writeReply(() => {
+            const prepared = prepareLivePublish(body);
+            if (!prepared.ok) return json(400, { error: prepared.error });
+            const result = publishLiveDrafts(store, body, prepared.date);
+            return result.status === 200 ? json(200, result.body) : json(400, result.body);
+          }),
+        }),
+      },
     },
   });
 }
@@ -178,6 +248,22 @@ export function startLugasSpike(store: WorkspaceStore) {
   const listener = createLugasSpikeApp(store).serve({
     hostname: '127.0.0.1', port: 0, maxRequestBodySize: REENCODED_JSON_RELAY_BUDGET,
   });
+  const proxyLiveRoomWrite: LiveRoomWriteProxy = async (request, path, body) => {
+    const destination = new URL(listener.url);
+    destination.pathname = path;
+    destination.search = new URL(request.url).search;
+    try {
+      return await fetch(destination, {
+        method: request.method,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: request.signal,
+        redirect: 'manual',
+      });
+    } catch {
+      return Response.json({ error: 'Live-room write service unavailable.' }, { status: 502 });
+    }
+  };
   const proxyReminderMeetWrite: ReminderMeetWriteProxy = async (request, path, body) => {
     const destination = new URL(listener.url);
     destination.pathname = path;
@@ -239,6 +325,7 @@ export function startLugasSpike(store: WorkspaceStore) {
     },
     proxyStandupMemberWrite,
     proxyReminderMeetWrite,
+    proxyLiveRoomWrite,
     shutdown: () => listener.lugasLifecycle.shutdown(),
   };
 }
