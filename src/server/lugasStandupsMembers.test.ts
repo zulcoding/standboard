@@ -361,6 +361,21 @@ describe.each([['Elysia', false], ['Lugas', true]] as const)('%s standups/member
     }
   });
 
+  test('standups accept a large ignored JSON field without forwarding it', async () => {
+    const { post, store, proxyStandupMemberWrite } = setup(optIn);
+    const { entry } = await expectWorkspace(await post(standupsPath, {
+      ...standup, ignored: 'x'.repeat(2 * 1024 * 1024),
+    }), 200, store.getState());
+    expect(entry!.plans).toHaveLength(1);
+    expect(entry!.plans[0].text).toBe('Plan');
+    if (proxyStandupMemberWrite) {
+      expect(proxyStandupMemberWrite).toHaveBeenCalledTimes(1);
+      expect(proxyStandupMemberWrite.mock.calls[0][2]).toEqual({
+        ...standup, plans: ['Plan'], completed: [], blockers: [], mood: '', source: '',
+      });
+    }
+  });
+
   test('standups accept recognized content beyond the Lugas default 1 MiB limit', async () => {
     const { post, store } = setup(optIn);
     const line = 'x'.repeat(400);
