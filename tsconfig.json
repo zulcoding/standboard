@@ -12,6 +12,7 @@
     ],
     "skipLibCheck": true,
     "moduleResolution": "bundler",
+    "customConditions": ["bun"],
     "isolatedModules": true,
     "moduleDetection": "force",
     "allowJs": true,

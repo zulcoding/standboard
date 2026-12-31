@@ -18,12 +18,17 @@ async function startServer() {
     console.error(`[StandBoard] RECOVERY MODE ACTIVE: ${recovery.reason}`);
   }
 
+  const lugas = process.env.STANDBOARD_LUGAS_SPIKE === '1'
+    ? (await import('./src/server/lugasSpike')).startLugasWorkspaceRead(store)
+    : undefined;
   const app = createStandBoardApp({
     store,
     gemini: createGeminiService(),
     verifyWsAuth: createDefaultWsAuthVerifier(),
+    proxyWorkspaceRead: lugas?.proxyWorkspaceRead,
   });
 
+  let stopVite: (() => Promise<void>) | undefined;
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -39,13 +44,7 @@ async function startServer() {
     const vitePort = typeof addr === 'object' && addr ? addr.port : 5173;
     const viteOrigin = `http://127.0.0.1:${vitePort}`;
 
-    const shutdownVite = async () => {
-      getLiveSessionTracker(app)?.closeAll();
-      await vite.close();
-      process.exit(0);
-    };
-    process.once('SIGINT', shutdownVite);
-    process.once('SIGTERM', shutdownVite);
+    stopVite = () => vite.close();
 
     app.all('/*', async ({ request }) => {
       const reqUrl = new URL(request.url);
@@ -98,6 +97,16 @@ async function startServer() {
     port: PORT,
     hostname: '0.0.0.0',
   });
+
+  if (lugas || stopVite) {
+    const shutdown = async () => {
+      getLiveSessionTracker(app)?.closeAll();
+      await Promise.all([stopVite?.(), lugas?.shutdown()]);
+      process.exit(0);
+    };
+    process.once('SIGINT', shutdown);
+    process.once('SIGTERM', shutdown);
+  }
 
   console.log(`StandBoard Elysia 2 server running on http://0.0.0.0:${PORT}`);
 }

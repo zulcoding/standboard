@@ -40,6 +40,7 @@ import {
   type LiveSessionLike,
 } from './geminiService';
 import { createDefaultWsAuthVerifier, type WsAuthVerifier } from './wsAuth';
+import { readWorkspace, WORKSPACE_READ_PATH } from './workspaceRead';
 
 const ALLOWED_DIVISIONS = new Set<DivisionId>(['engineering', 'm2mpd', 'design']);
 const ALLOWED_CHAT_MODELS = new Set([
@@ -162,6 +163,7 @@ export interface StandBoardServerDeps {
   store: WorkspaceStore;
   gemini: GeminiService;
   verifyWsAuth: WsAuthVerifier;
+  proxyWorkspaceRead?: (request: Request) => Promise<Response>;
 }
 
 interface WsSessionSlot {
@@ -209,6 +211,12 @@ export function createStandBoardApp(partialDeps?: Partial<StandBoardServerDeps>)
   }
 
   const app = new Elysia()
+    .onRequest(({ request }) => {
+      if (partialDeps?.proxyWorkspaceRead && request.method === 'GET' &&
+        new URL(request.url).pathname === WORKSPACE_READ_PATH) {
+        return partialDeps.proxyWorkspaceRead(request);
+      }
+    })
     .use(
       websocket({
         idleTimeout: 120,
@@ -274,17 +282,9 @@ export function createStandBoardApp(partialDeps?: Partial<StandBoardServerDeps>)
         })
 
         .get('/workspace', ({ set }) => {
-          const recovery = store.getRecoveryStatus();
-          if (recovery.recoveryMode) {
-            set.status = 503;
-            return {
-              error:
-                recovery.reason ||
-                'Workspace storage is in recovery mode and cannot be overwritten.',
-              recoveryMode: true,
-            };
-          }
-          return store.getState();
+          const result = readWorkspace(store);
+          if (result.status !== 200) set.status = result.status;
+          return result.body;
         })
 
         .post(
