@@ -37,6 +37,7 @@ import {
   float32ToBase64Pcm16,
   Pcm24kPlayer,
 } from '../utils/audioPcm';
+import { requestLiveMicrophone, resumeAudioContext } from '../utils/liveAudio';
 import {
   flushTranscriptionBeforeClose,
   formatInterviewTranscript,
@@ -257,7 +258,7 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
     }
     interviewStreamRef.current = null;
     try {
-      void interviewAudioCtxRef.current?.close();
+      void interviewAudioCtxRef.current?.close().catch(() => {});
     } catch {
       // ignore
     }
@@ -280,7 +281,7 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
     }
     transcribeStreamRef.current = null;
     try {
-      void transcribeAudioCtxRef.current?.close();
+      void transcribeAudioCtxRef.current?.close().catch(() => {});
     } catch {
       // ignore
     }
@@ -350,14 +351,29 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
     setInterviewTurns([]);
 
     try {
+      const inputCtx = new AudioContext({ sampleRate: 16000 });
+      interviewAudioCtxRef.current = inputCtx;
+      const player = new Pcm24kPlayer();
+      interviewPlayerRef.current = player;
+      await Promise.all([resumeAudioContext(inputCtx), player.prepare()]);
+      if (!isCurrent()) return;
+
       const token = await getGoogleIdToken();
       if (!isCurrent()) return;
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await requestLiveMicrophone(navigator.mediaDevices, isCurrent);
       if (!isCurrent()) {
         stream.getTracks().forEach((track) => track.stop());
         return;
       }
       interviewStreamRef.current = stream;
+
+      await Promise.all([resumeAudioContext(inputCtx), player.prepare()]);
+      if (!isCurrent()) return;
+
+      const source = inputCtx.createMediaStreamSource(stream);
+      const processor = inputCtx.createScriptProcessor(4096, 1, 1);
+      source.connect(processor);
+      processor.connect(inputCtx.destination);
 
       const memberDisplayName = activeMember?.name ?? 'Team Member';
       const promptConfig = buildInterviewPromptConfig(
@@ -373,17 +389,6 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
         token: token ?? undefined,
       });
       interviewWsRef.current = socket;
-
-      const player = new Pcm24kPlayer();
-      player.ensureContext();
-      interviewPlayerRef.current = player;
-
-      const inputCtx = new AudioContext({ sampleRate: 16000 });
-      interviewAudioCtxRef.current = inputCtx;
-      const source = inputCtx.createMediaStreamSource(stream);
-      const processor = inputCtx.createScriptProcessor(4096, 1, 1);
-      source.connect(processor);
-      processor.connect(inputCtx.destination);
 
       let hadServerError = false;
 
@@ -417,7 +422,11 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
               });
             }
           } else if (data.type === 'audio' && data.audio) {
-            player.enqueue(data.audio);
+            if (!player.enqueue(data.audio)) {
+              setInterviewError('Audio playback stopped. Try starting the session again.');
+              cleanupInterviewResources();
+              setInterviewStatus('error');
+            }
           } else if (data.type === 'interrupted') {
             player.interrupt();
             setInterviewTurns((prev) =>
@@ -513,26 +522,32 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
     setInterimTranscript('');
 
     try {
+      const inputCtx = new AudioContext({ sampleRate: 16000 });
+      transcribeAudioCtxRef.current = inputCtx;
+      await resumeAudioContext(inputCtx);
+      if (!isCurrent()) return;
+
       const token = await getGoogleIdToken();
       if (!isCurrent()) return;
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await requestLiveMicrophone(navigator.mediaDevices, isCurrent);
       if (!isCurrent()) {
         stream.getTracks().forEach((track) => track.stop());
         return;
       }
       transcribeStreamRef.current = stream;
 
-      const socket = connectLiveTranscribeSocket({
-        token: token ?? undefined,
-      });
-      transcribeWsRef.current = socket;
+      await resumeAudioContext(inputCtx);
+      if (!isCurrent()) return;
 
-      const inputCtx = new AudioContext({ sampleRate: 16000 });
-      transcribeAudioCtxRef.current = inputCtx;
       const source = inputCtx.createMediaStreamSource(stream);
       const processor = inputCtx.createScriptProcessor(4096, 1, 1);
       source.connect(processor);
       processor.connect(inputCtx.destination);
+
+      const socket = connectLiveTranscribeSocket({
+        token: token ?? undefined,
+      });
+      transcribeWsRef.current = socket;
 
       let hadServerError = false;
 
