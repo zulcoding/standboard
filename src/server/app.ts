@@ -3,18 +3,13 @@ import { Elysia, NotFound, ParseError, t, ValidationError } from 'elysia';
 import { websocket } from 'elysia/websocket';
 import {
   extractErrorMessage,
-  getDefaultLiveSessionId,
   isValidIsoDate,
-  LIVE_ROOM_MESSAGE_MAX_LENGTH,
   normalizeInterviewLanguage,
   resolveExtractedDraftOwner,
-  selectPublishableLiveDrafts,
 } from '../utils/standupLogic';
 import type {
   DivisionId,
   LiveDraftActivity,
-  LiveSessionMessage,
-  LiveSessionRecord,
   WorkspaceState,
 } from '../types/standup';
 import {
@@ -31,7 +26,17 @@ import {
 } from './geminiService';
 import { createDefaultWsAuthVerifier, type WsAuthVerifier } from './wsAuth';
 import { readWorkspace, WORKSPACE_READ_PATH } from './workspaceRead';
-import { cleanString, DivisionIdSchema, formatCurrentTimeShort } from './requestValues';
+import { cleanString, DivisionIdSchema } from './requestValues';
+import {
+  ALLOWED_DIVISIONS, createLiveDrafts, createLiveSession, patchLiveDraft, postLiveMessage,
+  prepareLiveDrafts, prepareLiveMessage, prepareLivePublish, publishLiveDrafts, validateSessionOwnership,
+} from './liveRoomOperations';
+import {
+  LIVE_DRAFT_ROUTE, LIVE_DRAFTS_PATH, LIVE_DRAFTS_ROUTE, LIVE_MESSAGES_PATH, LIVE_MESSAGES_ROUTE,
+  LIVE_PUBLISH_PATH, LIVE_PUBLISH_ROUTE, LIVE_SESSIONS_PATH, LIVE_SESSIONS_ROUTE,
+  LiveDraftCreateSchema, LiveDraftParamsSchema, LiveDraftPatchSchema, LiveMessageCreateSchema,
+  LivePublishSchema, LiveSessionCreateSchema, type LiveRoomWriteProxy,
+} from './liveRoomSchemas';
 import { prepareMeetSpace, prepareReminderUpdate, recordReminderSend, saveMeetSpace, saveReminder } from './reminderMeetOperations';
 import {
   MEET_SPACE_PATH, MEET_SPACE_ROUTE, MeetSpaceCreateSchema,
@@ -48,7 +53,6 @@ import {
 import { createTask, deleteTask, patchTask, prepareTaskCreate, prepareTaskPatch } from './taskOperations';
 import { TaskCreateSchema, TaskParamsSchema, TaskPatchSchema, type TaskPatchInput } from './taskSchemas';
 
-const ALLOWED_DIVISIONS = new Set<DivisionId>(['engineering', 'm2mpd', 'design']);
 const ALLOWED_CHAT_MODELS = new Set([
   'gemini-4-hydrogen',
   'gemini-3.1-flash-lite',
@@ -95,32 +99,6 @@ function formatElysiaValidationError(err: unknown): string {
   return 'Invalid request payload.';
 }
 
-function validateSessionOwnership(
-  workspace: WorkspaceState,
-  divisionId: DivisionId,
-  rawSessionId: unknown
-): { ok: true; sessionId: string } | { ok: false; error: string } {
-  if (rawSessionId !== undefined && typeof rawSessionId === 'string' && !rawSessionId.trim()) {
-    return { ok: false, error: 'Session ID cannot be empty.' };
-  }
-  const sessionId =
-    typeof rawSessionId === 'string' && rawSessionId.trim()
-      ? cleanString(rawSessionId, 80)
-      : getDefaultLiveSessionId(divisionId);
-
-  const registered = workspace.liveSessions?.find((s) => s.id === sessionId);
-  if (registered && registered.divisionId !== divisionId) {
-    return {
-      ok: false,
-      error: 'Live session belongs to a different division.',
-    };
-  }
-  if (!registered && sessionId !== getDefaultLiveSessionId(divisionId)) {
-    return { ok: false, error: 'Live session is not available in this division.' };
-  }
-  return { ok: true, sessionId };
-}
-
 export interface LiveSessionTracker {
   activeCount: () => number;
   closeAll: () => void;
@@ -140,6 +118,7 @@ export interface StandBoardServerDeps {
   proxyTaskWrite?: (request: Request, body?: TaskPatchInput) => Promise<Response>;
   proxyStandupMemberWrite?: StandupMemberWriteProxy;
   proxyReminderMeetWrite?: ReminderMeetWriteProxy;
+  proxyLiveRoomWrite?: LiveRoomWriteProxy;
 }
 
 interface WsSessionSlot {
@@ -383,515 +362,74 @@ export function createStandBoardApp(partialDeps?: Partial<StandBoardServerDeps>)
         )
 
         .post(
-          '/live/sessions',
-          {
-            body: t.Object({
-              divisionId: DivisionIdSchema,
-              title: t.Optional(t.String()),
-            }),
-          },
-          ({ body, set }) => {
-            const divisionId = cleanString(body.divisionId, 40) as DivisionId;
-            if (!ALLOWED_DIVISIONS.has(divisionId)) {
-              set.status = 400;
-              return { error: 'Invalid division.' };
-            }
-
-            const title = cleanString(body.title, 80) || 'Concurrent Standup Session';
-
-            return store.transact((draft) => {
-              const sessions = (draft.liveSessions ??= []);
-              if (!sessions.some((s) => s.id === getDefaultLiveSessionId(divisionId))) {
-                const divName =
-                  draft.divisions.find((d) => d.id === divisionId)?.name ?? divisionId;
-                sessions.push({
-                  id: getDefaultLiveSessionId(divisionId),
-                  divisionId,
-                  title: `${divName} Main Session`,
-                  createdAt: new Date().toISOString(),
-                });
-              }
-
-              const session: LiveSessionRecord = {
-                id: `session-${divisionId}-${crypto.randomUUID().slice(0, 8)}`,
-                divisionId,
-                title,
-                createdAt: new Date().toISOString(),
-              };
-              sessions.push(session);
-              set.status = 201;
-              return { commit: true, value: { session, workspace: draft } };
-            });
+          LIVE_SESSIONS_ROUTE,
+          { body: LiveSessionCreateSchema },
+          ({ request, body, set }) => {
+            if (partialDeps?.proxyLiveRoomWrite) return partialDeps.proxyLiveRoomWrite(request, LIVE_SESSIONS_PATH, body);
+            const result = createLiveSession(store, body);
+            set.status = result.status;
+            return result.body;
           }
         )
 
         .post(
-          '/live/messages',
-          {
-            body: t.Object({
-              divisionId: DivisionIdSchema,
-              sessionId: t.Optional(t.String()),
-              speakerId: t.Optional(t.String()),
-              speakerName: t.Optional(t.String()),
-              role: t.Optional(t.String()),
-              text: t.String(),
-            }),
-          },
-          ({ body, set }) => {
-            const divisionId = cleanString(body.divisionId, 40) as DivisionId;
-            if (!ALLOWED_DIVISIONS.has(divisionId)) {
+          LIVE_MESSAGES_ROUTE,
+          { body: LiveMessageCreateSchema },
+          ({ request, body, set }) => {
+            const prepared = prepareLiveMessage(body);
+            if (!prepared.ok) {
               set.status = 400;
-              return { error: 'Invalid division.' };
+              return { error: prepared.error };
             }
-
-            const text = body.text.trim();
-            if (!text) {
-              set.status = 400;
-              return { error: 'Message text is required.' };
-            }
-            if (text.length > LIVE_ROOM_MESSAGE_MAX_LENGTH) {
-              set.status = 400;
-              return { error: `Room messages are limited to ${LIVE_ROOM_MESSAGE_MAX_LENGTH.toLocaleString('en-US')} characters. Shorten or split your message and try again.` };
-            }
-
-            const role =
-              body.role === 'ai-interviewer' || body.role === 'transcript'
-                ? body.role
-                : 'member';
-            const requestedSpeakerId = cleanString(body.speakerId, 80);
-
-            return store.transact((draft) => {
-              const sessionCheck = validateSessionOwnership(
-                draft,
-                divisionId,
-                body.sessionId
-              );
-              if (!sessionCheck.ok) {
-                set.status = 400;
-                return { commit: false, value: { error: sessionCheck.error } };
-              }
-
-              let speakerId = requestedSpeakerId;
-              let speakerName = cleanString(body.speakerName, 80);
-
-              if (role === 'ai-interviewer') {
-                speakerId = speakerId || 'ai';
-                speakerName = speakerName || 'StandBoard AI Interviewer';
-              } else {
-                const member = draft.members.find(
-                  (m) =>
-                    m.id === requestedSpeakerId &&
-                    m.divisionId === divisionId &&
-                    m.active
-                );
-                if (!member) {
-                  set.status = 400;
-                  return {
-                    commit: false,
-                    value: {
-                      error: 'Speaker must be an active member of this division.',
-                    },
-                  };
-                }
-                speakerId = member.id;
-                speakerName = speakerName || member.name;
-              }
-
-              const msg: LiveSessionMessage = {
-                id: `lm-${crypto.randomUUID().slice(0, 8)}`,
-                divisionId,
-                sessionId: sessionCheck.sessionId,
-                speakerId,
-                speakerName,
-                role,
-                text,
-                timestamp: formatCurrentTimeShort(),
-              };
-
-              draft.liveMessages.push(msg);
-
-              // Retain up to 80 messages per division+session without evicting other divisions
-              const sessionMsgIndices: number[] = [];
-              draft.liveMessages.forEach((m, idx) => {
-                if (
-                  m.divisionId === divisionId &&
-                  m.sessionId === sessionCheck.sessionId
-                ) {
-                  sessionMsgIndices.push(idx);
-                }
-              });
-              if (sessionMsgIndices.length > 80) {
-                const dropIndices = new Set(
-                  sessionMsgIndices.slice(0, sessionMsgIndices.length - 80)
-                );
-                draft.liveMessages = draft.liveMessages.filter(
-                  (_, idx) => !dropIndices.has(idx)
-                );
-              }
-
-              set.status = 201;
-              return { commit: true, value: { message: msg, workspace: draft } };
-            });
+            if (partialDeps?.proxyLiveRoomWrite) return partialDeps.proxyLiveRoomWrite(request, LIVE_MESSAGES_PATH, body);
+            const result = postLiveMessage(store, body, prepared.text);
+            set.status = result.status;
+            return result.body;
           }
         )
 
         .post(
-          '/live/drafts',
-          {
-            body: t.Union([
-              t.Object({
-                divisionId: DivisionIdSchema,
-                sessionId: t.Optional(t.String()),
-                memberId: t.String(),
-                category: t.String(),
-                text: t.String(),
-                source: t.Optional(t.String()),
-              }),
-              t.Object({
-                divisionId: t.Optional(DivisionIdSchema),
-                sessionId: t.Optional(t.String()),
-                drafts: t.Array(
-                  t.Object({
-                    divisionId: t.Optional(DivisionIdSchema),
-                    sessionId: t.Optional(t.String()),
-                    memberId: t.String(),
-                    category: t.String(),
-                    text: t.String(),
-                    source: t.Optional(t.String()),
-                  })
-                ),
-              }),
-            ]),
-          },
-          ({ body, set }) => {
-            const batchDivisionId =
-              'divisionId' in body && body.divisionId
-                ? (cleanString(body.divisionId, 40) as DivisionId)
-                : undefined;
-            const batchSessionId =
-              'sessionId' in body ? body.sessionId : undefined;
-            const draftsInput =
-              'drafts' in body && Array.isArray(body.drafts) ? body.drafts : [body];
-
-            if (draftsInput.length === 0) {
+          LIVE_DRAFTS_ROUTE,
+          { body: LiveDraftCreateSchema },
+          ({ request, body, set }) => {
+            const prepared = prepareLiveDrafts(body);
+            if (!prepared.ok) {
               set.status = 400;
-              return { error: 'At least one draft activity is required.' };
+              return { error: prepared.error };
             }
-
-            return store.transact((draft) => {
-              const added: LiveDraftActivity[] = [];
-
-              for (const raw of draftsInput) {
-                const item = raw as {
-                  divisionId?: unknown;
-                  sessionId?: unknown;
-                  text?: unknown;
-                  memberId?: unknown;
-                  category?: unknown;
-                  source?: unknown;
-                };
-                const itemDivisionId = cleanString(
-                  item.divisionId ?? batchDivisionId,
-                  40
-                ) as DivisionId;
-                if (!ALLOWED_DIVISIONS.has(itemDivisionId)) {
-                  set.status = 400;
-                  return {
-                    commit: false,
-                    value: { error: 'Each draft must specify a valid divisionId.' },
-                  };
-                }
-
-                const rawSessionId =
-                  item.sessionId !== undefined ? item.sessionId : batchSessionId;
-                const sessionCheck = validateSessionOwnership(
-                  draft,
-                  itemDivisionId,
-                  rawSessionId
-                );
-                if (!sessionCheck.ok) {
-                  set.status = 400;
-                  return { commit: false, value: { error: sessionCheck.error } };
-                }
-
-                const text = cleanString(item.text, 400);
-                const memberId = cleanString(item.memberId, 80);
-                if (!text) {
-                  set.status = 400;
-                  return { commit: false, value: { error: 'Draft text is required.' } };
-                }
-                const owner = draft.members.find(
-                  (m) =>
-                    m.id === memberId &&
-                    m.divisionId === itemDivisionId &&
-                    m.active
-                );
-                if (!owner) {
-                  set.status = 400;
-                  return {
-                    commit: false,
-                    value: {
-                      error: 'Draft owner must be an active member of the selected division.',
-                    },
-                  };
-                }
-
-                const category =
-                  item.category === 'completed' || item.category === 'blocker'
-                    ? item.category
-                    : 'plan';
-                const source = item.source === 'ai-extract' ? 'ai-extract' : 'manual';
-                added.push({
-                  id: `ld-${crypto.randomUUID().slice(0, 8)}`,
-                  divisionId: itemDivisionId,
-                  sessionId: sessionCheck.sessionId,
-                  memberId: owner.id,
-                  needsConfirmation: false,
-                  category,
-                  text,
-                  selected: true,
-                  source,
-                });
-              }
-
-              draft.liveDrafts.push(...added);
-              set.status = 201;
-              return { commit: true, value: { drafts: added, workspace: draft } };
-            });
+            if (partialDeps?.proxyLiveRoomWrite) return partialDeps.proxyLiveRoomWrite(request, LIVE_DRAFTS_PATH, body);
+            const result = createLiveDrafts(store, prepared);
+            set.status = result.status;
+            return result.body;
           }
         )
 
         .patch(
-          '/live/drafts/:id',
-          {
-            params: t.Object({ id: t.String() }),
-            body: t.Object({
-              selected: t.Optional(t.Boolean()),
-              text: t.Optional(t.String()),
-              memberId: t.Optional(t.String()),
-            }),
-          },
-          ({ params, body, set }) => {
-            const id = cleanString(params.id, 80);
-
-            return store.transact((draft) => {
-              const draftItem = draft.liveDrafts.find((d) => d.id === id);
-              if (!draftItem) {
-                set.status = 404;
-                return { commit: false, value: { error: 'Draft not found.' } };
-              }
-
-              const nextDraft = { ...draftItem };
-
-              if (body.memberId !== undefined) {
-                if (
-                  !draftItem.divisionId ||
-                  !ALLOWED_DIVISIONS.has(draftItem.divisionId)
-                ) {
-                  set.status = 400;
-                  return {
-                    commit: false,
-                    value: {
-                      error:
-                        'Legacy draft without a division cannot be assigned automatically.',
-                    },
-                  };
-                }
-                const nextMemberId = cleanString(body.memberId, 80);
-                const validOwner = draft.members.find(
-                  (m) =>
-                    m.id === nextMemberId &&
-                    m.divisionId === draftItem.divisionId &&
-                    m.active
-                );
-                if (!validOwner) {
-                  set.status = 400;
-                  return {
-                    commit: false,
-                    value: {
-                      error: 'Selected owner must be an active member of this division.',
-                    },
-                  };
-                }
-                nextDraft.memberId = validOwner.id;
-                nextDraft.needsConfirmation = false;
-              }
-
-              if (body.text !== undefined) {
-                const nextText = cleanString(body.text, 400);
-                if (!nextText) {
-                  set.status = 400;
-                  return {
-                    commit: false,
-                    value: { error: 'Draft text cannot be empty.' },
-                  };
-                }
-                nextDraft.text = nextText;
-              }
-
-              if (typeof body.selected === 'boolean') {
-                if (body.selected === true) {
-                  const hasDivisionAndSession =
-                    Boolean(nextDraft.divisionId) &&
-                    ALLOWED_DIVISIONS.has(nextDraft.divisionId as DivisionId) &&
-                    Boolean(nextDraft.sessionId);
-                  if (hasDivisionAndSession) {
-                    const sessionCheck = validateSessionOwnership(
-                      draft, nextDraft.divisionId as DivisionId, nextDraft.sessionId
-                    );
-                    if (!sessionCheck.ok) {
-                      set.status = 400;
-                      return { commit: false, value: { error: sessionCheck.error } };
-                    }
-                  }
-                  const validOwner =
-                    hasDivisionAndSession &&
-                    nextDraft.needsConfirmation !== true &&
-                    Boolean(nextDraft.memberId) &&
-                    draft.members.some(
-                      (m) =>
-                        m.id === nextDraft.memberId &&
-                        m.divisionId === nextDraft.divisionId &&
-                        m.active
-                    );
-                  if (!validOwner) {
-                    set.status = 400;
-                    return {
-                      commit: false,
-                      value: {
-                        error:
-                          'Confirm an active member from this division before selecting this draft.',
-                      },
-                    };
-                  }
-                }
-                nextDraft.selected = body.selected;
-              }
-
-              Object.assign(draftItem, nextDraft);
-              return { commit: true, value: { draft: draftItem, workspace: draft } };
-            });
+          LIVE_DRAFT_ROUTE,
+          { params: LiveDraftParamsSchema, body: LiveDraftPatchSchema },
+          ({ request, params, body, set }) => {
+            if (partialDeps?.proxyLiveRoomWrite) {
+              return partialDeps.proxyLiveRoomWrite(request, `${LIVE_DRAFTS_PATH}/${encodeURIComponent(params.id)}`, body);
+            }
+            const result = patchLiveDraft(store, params.id, body);
+            set.status = result.status;
+            return result.body;
           }
         )
 
         .post(
-          '/live/publish',
-          {
-            body: t.Object({
-              divisionId: DivisionIdSchema,
-              date: t.String(),
-              sessionId: t.Optional(t.String()),
-            }),
-          },
-          ({ body, set }) => {
-            const divisionId = cleanString(body.divisionId, 40) as DivisionId;
-            const date = cleanString(body.date, 20);
-            if (!ALLOWED_DIVISIONS.has(divisionId) || !isValidIsoDate(date)) {
+          LIVE_PUBLISH_ROUTE,
+          { body: LivePublishSchema },
+          ({ request, body, set }) => {
+            const prepared = prepareLivePublish(body);
+            if (!prepared.ok) {
               set.status = 400;
-              return { error: 'Invalid division or calendar date.' };
+              return { error: prepared.error };
             }
-
-            return store.transact((draft) => {
-              const sessionCheck = validateSessionOwnership(
-                draft,
-                divisionId,
-                body.sessionId
-              );
-              if (!sessionCheck.ok) {
-                set.status = 400;
-                return { commit: false, value: { error: sessionCheck.error } };
-              }
-              const targetSessionId = sessionCheck.sessionId;
-
-              const { matched: selectedDrafts, unconfirmed } =
-                selectPublishableLiveDrafts(
-                  draft.liveDrafts,
-                  draft.members,
-                  divisionId,
-                  targetSessionId
-                );
-
-              if (selectedDrafts.length === 0) {
-                set.status = 400;
-                return {
-                  commit: false,
-                  value: {
-                    error:
-                      'Select at least one confirmed draft activity in this division session to publish.',
-                  },
-                };
-              }
-
-              if (unconfirmed.length > 0) {
-                set.status = 400;
-                return {
-                  commit: false,
-                  value: {
-                    error:
-                      'All selected drafts must have a confirmed active member from this division before publishing.',
-                  },
-                };
-              }
-
-              const byMember = new Map<string, LiveDraftActivity[]>();
-              for (const item of selectedDrafts) {
-                const ownerId = item.memberId!;
-                const list = byMember.get(ownerId) ?? [];
-                list.push(item);
-                byMember.set(ownerId, list);
-              }
-
-              for (const [memberId, items] of byMember.entries()) {
-                let entry = draft.entries.find(
-                  (e) =>
-                    e.memberId === memberId &&
-                    e.divisionId === divisionId &&
-                    e.date === date
-                );
-                if (!entry) {
-                  entry = {
-                    id: `e-${crypto.randomUUID().slice(0, 8)}`,
-                    memberId,
-                    divisionId,
-                    date,
-                    plans: [],
-                    completed: [],
-                    blockers: [],
-                    mood: 'focused',
-                    updatedAt: `${formatCurrentTimeShort()} Local`,
-                    source: 'ai-interview',
-                  };
-                  draft.entries.push(entry);
-                }
-
-                for (const item of items) {
-                  const standupItem = {
-                    id: `pub-${crypto.randomUUID().slice(0, 6)}`,
-                    text: item.text,
-                    source: 'ai-interview' as const,
-                  };
-                  if (item.category === 'plan') entry.plans.push(standupItem);
-                  else if (item.category === 'completed')
-                    entry.completed.push(standupItem);
-                  else entry.blockers.push(standupItem);
-                }
-                entry.updatedAt = `${formatCurrentTimeShort()} Local`;
-                entry.source = 'ai-interview';
-              }
-
-              const publishedIds = new Set(selectedDrafts.map((d) => d.id));
-              draft.liveDrafts = draft.liveDrafts.filter(
-                (d) => !publishedIds.has(d.id)
-              );
-
-              return {
-                commit: true,
-                value: {
-                  publishedCount: selectedDrafts.length,
-                  workspace: draft,
-                },
-              };
-            });
+            if (partialDeps?.proxyLiveRoomWrite) return partialDeps.proxyLiveRoomWrite(request, LIVE_PUBLISH_PATH, body);
+            const result = publishLiveDrafts(store, body, prepared.date);
+            set.status = result.status;
+            return result.body;
           }
         )
 
