@@ -84,22 +84,39 @@ async function binaryBounds() {
   const client = openFixtureSocket(fixture.origin, LIVE_INTERVIEW_PATH, { audioFormat: 'binary' });
   try {
     await client.ready();
-    const sizes = [2 * MIB, 2 * MIB + 1, 4 * MIB + 1];
+    const session = fixture.mock.opened[0];
+    const callbacks = fixture.mock.interviews[0];
+    const sizes = [1, 2, 2 * MIB, 2 * MIB + 1, 4 * MIB + 1];
+    // The following nonempty input fences the empty send on the same socket.
+    client.socket.send(Buffer.alloc(0));
+    callbacks.onAudio('');
     for (const [index, size] of sizes.entries()) {
       const frame = Buffer.alloc(size, 0xe6);
-      frame.writeUInt32LE(index);
-      frame[size - 1] = 0x00;
+      if (size >= 4) {
+        frame.writeUInt32LE(index);
+        frame[size - 1] = 0x00;
+      } else if (size === 2) {
+        frame[1] = 0x00;
+      }
       client.socket.send(frame);
-      await waitFor(() => fixture.mock.opened[0].calls.length > index, 'binary input', 5_000);
-      const audio = fixture.mock.opened[0].calls[index].audio!.data;
+      await waitFor(() => session.calls.length > index, 'binary input', 5_000);
+      const audio = session.calls[index].audio!.data;
       assert.equal(Buffer.from(audio, 'base64').compare(frame), 0);
-      fixture.mock.interviews[0].onAudio(audio);
-      await waitFor(() => client.frames.length > index + 1, 'binary output', 5_000);
-      const output = client.frames[index + 1];
+      callbacks.onAudio(audio);
+      await waitFor(() => client.frames.length > index + 2, 'binary output', 5_000);
+      const output = client.frames[index + 2];
       assert(output instanceof ArrayBuffer);
       assert.equal(Buffer.from(output).compare(frame), 0);
     }
-    console.log(JSON.stringify({ probe: 'binary-round-trip', transport: 'lugas', sizes, byteExact: true }));
+    assert.equal(session.calls.length, sizes.length);
+    const empty = client.frames[1];
+    assert(empty instanceof ArrayBuffer);
+    assert.equal(empty.byteLength, 0);
+    assert.equal(client.frames.length, sizes.length + 2);
+    console.log(JSON.stringify({
+      probe: 'binary-round-trip', transport: 'lugas', sizes, byteExact: true,
+      zeroByte: { forwardedToMock: false, receivedByClient: true },
+    }));
   } finally { await fixture.stop(); }
 }
 
@@ -107,21 +124,80 @@ async function concurrency(transport: Transport) {
   const fixture = start(transport);
   const started = performance.now();
   const count = 8;
-  const clients = Array.from({ length: count }, (_, index) => openFixtureSocket(fixture.origin, livePaths[index % 2]));
-  const audio = clients.map((_, index) => Buffer.from([index, 255, 0, 12]).toString('base64'));
+  const { opened, interviews, transcriptions } = fixture.mock;
   try {
-    await Promise.all(clients.map((client) => client.ready()));
+    // Bind by observing each open in isolation; all eight then exchange frames concurrently.
+    const bindings: Array<{
+      index: number;
+      path: typeof livePaths[number];
+      kind: typeof opened[number]['kind'];
+      sessionIndex: number;
+      callbackIndex: number;
+      session: typeof opened[number];
+      client: ReturnType<typeof openFixtureSocket>;
+    }> = [];
+    for (let index = 0; index < count; index += 1) {
+      const path = livePaths[index % livePaths.length];
+      const kind = path === LIVE_INTERVIEW_PATH ? 'interview' : 'transcribe';
+      const sessionIndex = opened.length;
+      const interviewIndex = interviews.length;
+      const transcribeIndex = transcriptions.length;
+      const client = openFixtureSocket(fixture.origin, path);
+      await client.ready();
+      assert.equal(client.json()[0]?.type, 'ready');
+      assert.equal(client.socket.readyState, WebSocket.OPEN);
+      assert.equal(opened.length, sessionIndex + 1);
+      const session = opened[sessionIndex];
+      assert.equal(session.kind, kind);
+      assert.equal(interviews.length, interviewIndex + Number(kind === 'interview'));
+      assert.equal(transcriptions.length, transcribeIndex + Number(kind === 'transcribe'));
+      const callbackIndex = kind === 'interview' ? interviewIndex : transcribeIndex;
+      bindings.push({ index, path, kind, sessionIndex, callbackIndex, session, client });
+    }
     const peak = fixture.tracker.activeCount();
     assert.equal(peak, count);
-    assert.equal(fixture.mock.opened.filter(({ kind }) => kind === 'interview').length, 4);
-    assert.equal(fixture.mock.opened.filter(({ kind }) => kind === 'transcribe').length, 4);
-    clients.forEach((client, index) => client.send({ audio: audio[index] }));
-    await waitFor(() => fixture.mock.opened.every(({ calls }) => calls.length === 1), 'all concurrent inputs');
-    assert.deepEqual(fixture.mock.opened.map(({ calls }) => calls[0].audio?.data).sort(), audio.sort());
-    clients.forEach((client) => client.terminate());
+    const audio = (index: number) => Buffer.from([index, 255, 0, 12]).toString('base64');
+    const marker = (index: number) => `session-${index}`;
+    const fence = (index: number) => `end-of-burst-${index}`;
+    bindings.forEach(({ client, index }) => client.send({ audio: audio(index) }));
+    await waitFor(() => bindings.every(({ session }) => session.calls.length), 'all concurrent inputs');
+
+    for (const { kind, callbackIndex, index } of bindings) {
+      if (kind === 'interview') {
+        interviews[callbackIndex].onAudio(audio(index + count));
+        interviews[callbackIndex].onOutputTranscript(marker(index));
+      } else {
+        transcriptions[callbackIndex].onInterim(marker(index));
+        transcriptions[callbackIndex].onFinal(marker(index));
+      }
+    }
+    // Send a fence per socket after the entire burst, then check each ordered inbox for cross-talk.
+    for (const { kind, callbackIndex, index } of bindings) {
+      if (kind === 'interview') interviews[callbackIndex].onOutputTranscript(fence(index));
+      else transcriptions[callbackIndex].onFinal(fence(index));
+    }
+    await waitFor(() => bindings.every(({ client, index }) => client.json().some(({ text }) => text === fence(index))), 'all output fences');
+    for (const { client, session, kind, index } of bindings) {
+      assert.deepEqual(session.calls, [{ audio: { data: audio(index), mimeType: 'audio/pcm;rate=16000' } }], `upstream client ${index}`);
+      assert.deepEqual(client.json().slice(1), kind === 'interview' ? [
+        { type: 'audio', audio: audio(index + count) },
+        { type: 'outputTranscript', text: marker(index) },
+        { type: 'outputTranscript', text: fence(index) },
+      ] : [
+        { type: 'interim', text: marker(index) },
+        { type: 'final', text: marker(index) },
+        { type: 'final', text: fence(index) },
+      ], `downstream client ${index}`);
+    }
+    bindings.forEach(({ client }) => client.terminate());
     await waitFor(() => fixture.tracker.activeCount() === 0, 'all concurrent sessions closed');
-    assert(fixture.mock.opened.every(({ closes }) => closes === 1));
-    console.log(JSON.stringify({ probe: 'concurrency', transport, peak, ended: 0, elapsedMs: Math.round(performance.now() - started) }));
+    for (const { session, index } of bindings) assert.equal(session.closes, 1, `cleanup client ${index}`);
+    console.log(JSON.stringify({
+      probe: 'concurrency', transport, peak, ended: fixture.tracker.activeCount(), elapsedMs: Math.round(performance.now() - started),
+      receipts: bindings.map(({ index, path, kind, sessionIndex, callbackIndex, session }) => ({
+        index, path, kind, sessionIndex, callbackIndex, upstream: true, downstream: true, closes: session.closes,
+      })),
+    }));
   } finally { await fixture.stop(); }
 }
 
