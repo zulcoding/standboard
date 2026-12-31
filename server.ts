@@ -18,18 +18,20 @@ async function startServer() {
     console.error(`[StandBoard] RECOVERY MODE ACTIVE: ${recovery.reason}`);
   }
 
+  const gemini = createGeminiService();
   const lugas = process.env.STANDBOARD_LUGAS_SPIKE === '1'
-    ? (await import('./src/server/lugasSpike')).startLugasSpike(store)
+    ? (await import('./src/server/lugasSpike')).startLugasSpike(store, gemini)
     : undefined;
   const app = createStandBoardApp({
     store,
-    gemini: createGeminiService(),
+    gemini,
     verifyWsAuth: createDefaultWsAuthVerifier(),
     proxyWorkspaceRead: lugas?.proxyWorkspaceRead,
     proxyTaskWrite: lugas?.proxyTaskWrite,
     proxyStandupMemberWrite: lugas?.proxyStandupMemberWrite,
     proxyReminderMeetWrite: lugas?.proxyReminderMeetWrite,
     proxyLiveRoomWrite: lugas?.proxyLiveRoomWrite,
+    proxyAiWrite: lugas?.proxyAiWrite,
   });
 
   let stopVite: (() => Promise<void>) | undefined;

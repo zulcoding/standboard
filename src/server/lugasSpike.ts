@@ -1,6 +1,12 @@
 import { TypeBoxValidator, type AnySchema, type UnwrapSchema } from 'elysia';
 import { defineApp, json, route } from 'lugas';
 import { extractErrorMessage } from '../utils/standupLogic';
+import { analyzeVelocity, chatWithGemini, extractStandup, transcribeAudio } from './aiOperations';
+import {
+  AI_CHAT_PATH, AI_EXTRACT_PATH, AI_TRANSCRIBE_PATH, AI_VELOCITY_PATH,
+  AiChatSchema, AiExtractSchema, AiTranscribeSchema, AiVelocitySchema, type AiWriteProxy,
+} from './aiSchemas';
+import { createGeminiService, type GeminiService } from './geminiService';
 import {
   createLiveDrafts, createLiveSession, patchLiveDraft, postLiveMessage,
   prepareLiveDrafts, prepareLiveMessage, prepareLivePublish, publishLiveDrafts,
@@ -73,20 +79,42 @@ const liveDraftCreateBody = standardSchema(LiveDraftCreateSchema, 'Invalid live 
 const liveDraftPatchBody = standardSchema(LiveDraftPatchSchema, 'Invalid live draft request.');
 const liveDraftParams = standardSchema(LiveDraftParamsSchema, 'Invalid live draft ID.');
 const livePublishBody = standardSchema(LivePublishSchema, 'Invalid live publish request.');
+const aiChatBody = standardSchema(AiChatSchema, 'Invalid chat request.');
+const aiVelocityBody = standardSchema(AiVelocitySchema, 'Invalid velocity analysis request.');
+const aiExtractBody = standardSchema(AiExtractSchema, 'Invalid standup extraction request.');
+const aiTranscribeBody = standardSchema(AiTranscribeSchema, 'Invalid audio transcription request.');
+const aiJsonInit = { headers: { 'content-type': 'application/json;charset=utf-8' } };
+
+function writeErrorReply(error: unknown, init?: ResponseInit) {
+  if (error instanceof WorkspaceRecoveryError) {
+    return json(503, { error: error.message, recoveryMode: true as const }, init);
+  }
+  console.error('Server error:', error);
+  return json(500, { error: extractErrorMessage(error, 'Internal server error.') }, init);
+}
 
 function writeReply<Reply extends Response>(respond: () => Reply) {
   try {
     return respond();
   } catch (error) {
-    if (error instanceof WorkspaceRecoveryError) {
-      return json(503, { error: error.message, recoveryMode: true as const });
-    }
-    console.error('Server error:', error);
-    return json(500, { error: extractErrorMessage(error, 'Internal server error.') });
+    return writeErrorReply(error);
   }
 }
 
-export function createLugasSpikeApp(store: WorkspaceStore) {
+export function createLugasSpikeApp(
+  store: WorkspaceStore,
+  gemini = createGeminiService(),
+  disableAiIdleTimeout?: (request: Request) => void,
+) {
+  async function aiReply<Reply extends Response>(request: Request, respond: () => Promise<Reply>) {
+    try {
+      disableAiIdleTimeout?.(request);
+      return await respond();
+    } catch (error) {
+      return writeErrorReply(error, aiJsonInit);
+    }
+  }
+
   return defineApp({
     routes: {
       [WORKSPACE_READ_PATH]: {
@@ -240,14 +268,72 @@ export function createLugasSpikeApp(store: WorkspaceStore) {
           }),
         }),
       },
+      [AI_CHAT_PATH]: {
+        POST: route({
+          body: aiChatBody,
+          budget: REENCODED_JSON_RELAY_BUDGET,
+          handler: ({ body, request }) => aiReply(request, async () => {
+            const result = await chatWithGemini(store, gemini, body);
+            return result.status === 200 ? json(200, result.body, aiJsonInit) : json(result.status, result.body, aiJsonInit);
+          }),
+        }),
+      },
+      [AI_VELOCITY_PATH]: {
+        POST: route({
+          body: aiVelocityBody,
+          budget: REENCODED_JSON_RELAY_BUDGET,
+          handler: ({ body, request }) => aiReply(request, async () => {
+            const result = await analyzeVelocity(store, gemini, body);
+            return result.status === 200 ? json(200, result.body, aiJsonInit) : json(result.status, result.body, aiJsonInit);
+          }),
+        }),
+      },
+      [AI_EXTRACT_PATH]: {
+        POST: route({
+          body: aiExtractBody,
+          budget: REENCODED_JSON_RELAY_BUDGET,
+          handler: ({ body, request }) => aiReply(request, async () => {
+            const result = await extractStandup(store, gemini, body);
+            return result.status === 200 ? json(200, result.body, aiJsonInit) : json(result.status, result.body, aiJsonInit);
+          }),
+        }),
+      },
+      [AI_TRANSCRIBE_PATH]: {
+        POST: route({
+          body: aiTranscribeBody,
+          budget: REENCODED_JSON_RELAY_BUDGET,
+          handler: ({ body, request }) => aiReply(request, async () => {
+            const result = await transcribeAudio(gemini, body);
+            return result.status === 200 ? json(200, result.body, aiJsonInit) : json(result.status, result.body, aiJsonInit);
+          }),
+        }),
+      },
     },
   });
 }
 
-export function startLugasSpike(store: WorkspaceStore) {
-  const listener = createLugasSpikeApp(store).serve({
+export function startLugasSpike(store: WorkspaceStore, gemini?: GeminiService) {
+  const listener = createLugasSpikeApp(store, gemini, (request) => {
+    listener.timeout(request, 0);
+  }).serve({
     hostname: '127.0.0.1', port: 0, maxRequestBodySize: REENCODED_JSON_RELAY_BUDGET,
   });
+  const proxyAiWrite: AiWriteProxy = async (request, path, body) => {
+    const destination = new URL(path, listener.url);
+    destination.search = new URL(request.url).search;
+    try {
+      return await fetch(destination, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: request.signal,
+        timeout: false,
+        redirect: 'manual',
+      });
+    } catch {
+      return Response.json({ error: 'AI service unavailable.' }, { ...aiJsonInit, status: 502 });
+    }
+  };
   const proxyLiveRoomWrite: LiveRoomWriteProxy = async (request, path, body) => {
     const destination = new URL(listener.url);
     destination.pathname = path;
@@ -326,6 +412,7 @@ export function startLugasSpike(store: WorkspaceStore) {
     proxyStandupMemberWrite,
     proxyReminderMeetWrite,
     proxyLiveRoomWrite,
+    proxyAiWrite,
     shutdown: () => listener.lugasLifecycle.shutdown(),
   };
 }
