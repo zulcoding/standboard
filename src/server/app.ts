@@ -5,7 +5,6 @@ import {
   extractErrorMessage,
   getDefaultLiveSessionId,
   isValidIsoDate,
-  isValidMeetUrl,
   LIVE_ROOM_MESSAGE_MAX_LENGTH,
   normalizeInterviewLanguage,
   resolveExtractedDraftOwner,
@@ -16,9 +15,6 @@ import type {
   LiveDraftActivity,
   LiveSessionMessage,
   LiveSessionRecord,
-  MeetSpaceRecord,
-  ReminderConfig,
-  ReminderLog,
   WorkspaceState,
 } from '../types/standup';
 import {
@@ -36,6 +32,12 @@ import {
 import { createDefaultWsAuthVerifier, type WsAuthVerifier } from './wsAuth';
 import { readWorkspace, WORKSPACE_READ_PATH } from './workspaceRead';
 import { cleanString, DivisionIdSchema, formatCurrentTimeShort } from './requestValues';
+import { prepareMeetSpace, prepareReminderUpdate, recordReminderSend, saveMeetSpace, saveReminder } from './reminderMeetOperations';
+import {
+  MEET_SPACE_PATH, MEET_SPACE_ROUTE, MeetSpaceCreateSchema,
+  REMINDER_PATH, REMINDER_ROUTE, REMINDER_SEND_PATH, REMINDER_SEND_ROUTE,
+  ReminderParamsSchema, ReminderSendSchema, ReminderUpdateSchema, type ReminderMeetWriteProxy,
+} from './reminderMeetSchemas';
 import { carryOverStandup, createMember, prepareCarryOver, prepareMemberCreate, prepareStandupCreate, saveStandup } from './standupMemberOperations';
 import {
   CARRY_OVER_PATH, CARRY_OVER_ROUTE, CarryOverSchema,
@@ -137,6 +139,7 @@ export interface StandBoardServerDeps {
   proxyWorkspaceRead?: (request: Request) => Promise<Response>;
   proxyTaskWrite?: (request: Request, body?: TaskPatchInput) => Promise<Response>;
   proxyStandupMemberWrite?: StandupMemberWriteProxy;
+  proxyReminderMeetWrite?: ReminderMeetWriteProxy;
 }
 
 interface WsSessionSlot {
@@ -332,180 +335,50 @@ export function createStandBoardApp(partialDeps?: Partial<StandBoardServerDeps>)
         )
 
         .put(
-          '/reminders/:divisionId',
-          {
-            params: t.Object({ divisionId: DivisionIdSchema }),
-            body: t.Object({
-              enabled: t.Optional(t.Boolean()),
-              time: t.Optional(t.String()),
-              timezone: t.Optional(t.String()),
-              days: t.Optional(t.Array(t.Number())),
-              channel: t.Optional(t.String()),
-              customPrompt: t.Optional(t.String()),
-            }),
-          },
-          ({ params, body, set }) => {
-            const divisionId = cleanString(params.divisionId, 40) as DivisionId;
-            if (!ALLOWED_DIVISIONS.has(divisionId)) {
+          REMINDER_ROUTE,
+          { params: ReminderParamsSchema, body: ReminderUpdateSchema },
+          ({ request, params, body, set }) => {
+            const prepared = prepareReminderUpdate(body);
+            if (!prepared.ok) {
               set.status = 400;
-              return { error: 'Invalid division.' };
+              return { error: prepared.error };
             }
-
-            const time = cleanString(body.time, 10);
-            if (time && !/^\d{2}:\d{2}$/.test(time)) {
-              set.status = 400;
-              return { error: 'Reminder time must be HH:mm format.' };
+            if (partialDeps?.proxyReminderMeetWrite) {
+              const path = REMINDER_PATH.replace(':divisionId', params.divisionId);
+              return partialDeps.proxyReminderMeetWrite(request, path, prepared.body);
             }
-
-            return store.transact((draft) => {
-              const existing = draft.reminders.find(
-                (r) => r.divisionId === divisionId
-              );
-              const allowedChannels = new Set([
-                'in-app',
-                'email-digest',
-                'slack-webhook',
-              ]);
-              const nextChannel =
-                body.channel && allowedChannels.has(body.channel)
-                  ? (body.channel as ReminderConfig['channel'])
-                  : existing?.channel ?? 'in-app';
-
-              const nextDays = Array.isArray(body.days)
-                ? body.days.filter((d) => typeof d === 'number' && d >= 0 && d <= 6)
-                : existing?.days ?? [1, 2, 3, 4, 5];
-
-              if (existing) {
-                if (typeof body.enabled === 'boolean') existing.enabled = body.enabled;
-                if (time) existing.time = time;
-                if (body.timezone) existing.timezone = cleanString(body.timezone, 60);
-                existing.days = nextDays;
-                existing.channel = nextChannel;
-                if (body.customPrompt !== undefined) {
-                  existing.customPrompt = cleanString(body.customPrompt, 300);
-                }
-              } else {
-                draft.reminders.push({
-                  id: `rem-${divisionId}`,
-                  divisionId,
-                  enabled: Boolean(body.enabled ?? true),
-                  time: time || '09:00',
-                  timezone: cleanString(body.timezone, 60) || 'UTC',
-                  days: nextDays,
-                  channel: nextChannel,
-                  customPrompt:
-                    cleanString(body.customPrompt, 300) ||
-                    'Share your daily standup update.',
-                });
-              }
-
-              return { commit: true, value: { workspace: draft } };
-            });
+            return saveReminder(store, params.divisionId, prepared.body, prepared.time);
           }
         )
 
         .post(
-          '/reminders/:divisionId/send',
-          {
-            params: t.Object({ divisionId: DivisionIdSchema }),
-            body: t.Object({
-              recipientNames: t.Optional(t.Array(t.String())),
-              message: t.Optional(t.String()),
-            }),
-          },
-          ({ params, body, set }) => {
-            const divisionId = cleanString(params.divisionId, 40) as DivisionId;
-            if (!ALLOWED_DIVISIONS.has(divisionId)) {
-              set.status = 400;
-              return { error: 'Invalid division.' };
+          REMINDER_SEND_ROUTE,
+          { params: ReminderParamsSchema, body: ReminderSendSchema },
+          ({ request, params, body: { recipientNames, message } }) => {
+            const body = { recipientNames, message };
+            if (partialDeps?.proxyReminderMeetWrite) {
+              const path = REMINDER_SEND_PATH.replace(':divisionId', params.divisionId);
+              return partialDeps.proxyReminderMeetWrite(request, path, body);
             }
-
-            const recipients = Array.isArray(body.recipientNames)
-              ? body.recipientNames.map((n) => cleanString(n, 80)).filter(Boolean)
-              : [];
-            const message =
-              cleanString(body.message, 300) ||
-              'Friendly reminder to submit your daily standup check-in.';
-
-            return store.transact((draft) => {
-              const config = draft.reminders.find(
-                (r) => r.divisionId === divisionId
-              );
-              const nowIso = new Date().toISOString();
-              if (config) {
-                config.lastTriggeredAt = nowIso;
-              }
-
-              const targetSummary =
-                recipients.length > 0 ? recipients : ['Pending Team Members'];
-
-              const log: ReminderLog = {
-                id: `rlog-${crypto.randomUUID().slice(0, 8)}`,
-                timestamp: nowIso,
-                divisionId,
-                recipientNames: targetSummary,
-                channel: config?.channel ?? 'in-app',
-                message,
-              };
-
-              draft.reminderLogs.unshift(log);
-              draft.reminderLogs = draft.reminderLogs.slice(0, 30);
-              return {
-                commit: true,
-                value: {
-                  logged: true,
-                  notice: `Reminder recorded in audit log for ${targetSummary.length} member(s) (channel: ${log.channel}; external delivery not dispatched).`,
-                  log,
-                  workspace: draft,
-                },
-              };
-            });
+            return recordReminderSend(store, params.divisionId, body);
           }
         )
 
         .post(
-          '/meet-spaces',
-          {
-            body: t.Object({
-              name: t.Optional(t.String()),
-              meetingUri: t.String(),
-              meetingCode: t.Optional(t.String()),
-              divisionId: DivisionIdSchema,
-              title: t.Optional(t.String()),
-            }),
-          },
-          ({ body, set }) => {
-            const meetingUri = cleanString(body.meetingUri, 300);
-            const meetingCode = cleanString(body.meetingCode, 60);
-            const name = cleanString(body.name, 120);
-            const title = cleanString(body.title, 120) || 'Daily Standup Video Meet';
-            const divisionId = cleanString(body.divisionId, 40) as DivisionId;
-
-            if (!isValidMeetUrl(meetingUri)) {
+          MEET_SPACE_ROUTE,
+          { body: MeetSpaceCreateSchema },
+          ({ request, body, set }) => {
+            const prepared = prepareMeetSpace(body);
+            if (!prepared.ok) {
               set.status = 400;
-              return { error: 'Invalid Google Meet URL.' };
+              return { error: prepared.error };
             }
-            if (!ALLOWED_DIVISIONS.has(divisionId)) {
-              set.status = 400;
-              return { error: 'Invalid division.' };
+            if (partialDeps?.proxyReminderMeetWrite) {
+              return partialDeps.proxyReminderMeetWrite(request, MEET_SPACE_PATH, prepared.body);
             }
-
-            return store.transact((draft) => {
-              const record: MeetSpaceRecord = {
-                id: `meet-${crypto.randomUUID().slice(0, 8)}`,
-                name: name || meetingCode,
-                meetingUri,
-                meetingCode: meetingCode || meetingUri.split('/').pop() || 'standup',
-                createdAt: new Date().toISOString(),
-                divisionId,
-                title,
-              };
-
-              draft.meetSpaces.unshift(record);
-              draft.meetSpaces = draft.meetSpaces.slice(0, 20);
-              set.status = 201;
-              return { commit: true, value: { record, workspace: draft } };
-            });
+            const result = saveMeetSpace(store, prepared.record);
+            set.status = 201;
+            return result;
           }
         )
 

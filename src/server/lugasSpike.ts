@@ -1,6 +1,11 @@
 import { TypeBoxValidator, type AnySchema, type UnwrapSchema } from 'elysia';
 import { defineApp, json, route } from 'lugas';
 import { extractErrorMessage } from '../utils/standupLogic';
+import { prepareMeetSpace, prepareReminderUpdate, recordReminderSend, saveMeetSpace, saveReminder } from './reminderMeetOperations';
+import {
+  MEET_SPACE_PATH, MeetSpaceCreateSchema, REMINDER_PATH, REMINDER_SEND_PATH,
+  ReminderParamsSchema, ReminderSendSchema, ReminderUpdateSchema, type ReminderMeetWriteProxy,
+} from './reminderMeetSchemas';
 import { carryOverStandup, createMember, saveStandup } from './standupMemberOperations';
 import {
   CARRY_OVER_PATH, CarryOverSchema, MEMBERS_PATH, MemberCreateSchema, STANDUPS_PATH, StandupCreateSchema,
@@ -14,7 +19,7 @@ import { readWorkspace, WORKSPACE_READ_PATH } from './workspaceRead';
 const TASKS_PATH = '/api/tasks';
 const TASK_PATH = '/api/tasks/:id';
 const BUN_DEFAULT_BODY_LIMIT = 128 * 1024 * 1024;
-const STANDUP_RELAY_BUDGET = 8 * BUN_DEFAULT_BODY_LIMIT;
+const REENCODED_JSON_RELAY_BUDGET = 8 * BUN_DEFAULT_BODY_LIMIT;
 
 type StandardSchema<Value> = {
   '~standard': {
@@ -49,6 +54,10 @@ const taskParams = standardSchema(TaskParamsSchema, 'Invalid task request.');
 const standupBody = standardSchema(StandupCreateSchema, 'Invalid standup request.');
 const carryOverBody = standardSchema(CarryOverSchema, 'Invalid carry-over request.');
 const memberBody = standardSchema(MemberCreateSchema, 'Invalid member request.');
+const reminderParams = standardSchema(ReminderParamsSchema, 'Invalid division.');
+const reminderBody = standardSchema(ReminderUpdateSchema, 'Invalid reminder settings.');
+const reminderSendBody = standardSchema(ReminderSendSchema, 'Invalid reminder send request.');
+const meetSpaceBody = standardSchema(MeetSpaceCreateSchema, 'Invalid Meet space request.');
 
 function writeReply<Reply extends Response>(respond: () => Reply) {
   try {
@@ -103,7 +112,7 @@ export function createLugasSpikeApp(store: WorkspaceStore) {
       [STANDUPS_PATH]: {
         POST: route({
           body: standupBody,
-          budget: STANDUP_RELAY_BUDGET,
+          budget: REENCODED_JSON_RELAY_BUDGET,
           handler: ({ body }) => writeReply(() => {
             const result = saveStandup(store, body);
             if (result.status === 200) return json(200, result.body);
@@ -130,14 +139,62 @@ export function createLugasSpikeApp(store: WorkspaceStore) {
           }),
         }),
       },
+      [REMINDER_PATH]: {
+        PUT: route({
+          params: reminderParams,
+          body: reminderBody,
+          budget: REENCODED_JSON_RELAY_BUDGET,
+          handler: ({ params, body }) => writeReply(() => {
+            const prepared = prepareReminderUpdate(body);
+            if (!prepared.ok) return json(400, { error: prepared.error });
+            return json(200, saveReminder(store, params.divisionId, prepared.body, prepared.time));
+          }),
+        }),
+      },
+      [REMINDER_SEND_PATH]: {
+        POST: route({
+          params: reminderParams,
+          body: reminderSendBody,
+          budget: REENCODED_JSON_RELAY_BUDGET,
+          handler: ({ params, body }) => writeReply(() => json(200, recordReminderSend(store, params.divisionId, body))),
+        }),
+      },
+      [MEET_SPACE_PATH]: {
+        POST: route({
+          body: meetSpaceBody,
+          budget: REENCODED_JSON_RELAY_BUDGET,
+          handler: ({ body }) => writeReply(() => {
+            const prepared = prepareMeetSpace(body);
+            if (!prepared.ok) return json(400, { error: prepared.error });
+            return json(201, saveMeetSpace(store, prepared.record));
+          }),
+        }),
+      },
     },
   });
 }
 
 export function startLugasSpike(store: WorkspaceStore) {
   const listener = createLugasSpikeApp(store).serve({
-    hostname: '127.0.0.1', port: 0, maxRequestBodySize: STANDUP_RELAY_BUDGET,
+    hostname: '127.0.0.1', port: 0, maxRequestBodySize: REENCODED_JSON_RELAY_BUDGET,
   });
+  const proxyReminderMeetWrite: ReminderMeetWriteProxy = async (request, path, body) => {
+    const destination = new URL(listener.url);
+    destination.pathname = path;
+    destination.search = new URL(request.url).search;
+    try {
+      const wireJSON = JSON as JSON & { rawJSON: (text: string) => unknown };
+      return await fetch(destination, {
+        method: request.method,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body, (_key, value: unknown) => Object.is(value, -0) ? wireJSON.rawJSON('-0') : value),
+        signal: request.signal,
+        redirect: 'manual',
+      });
+    } catch {
+      return Response.json({ error: 'Reminder/Meet write service unavailable.' }, { status: 502 });
+    }
+  };
   const proxyStandupMemberWrite: StandupMemberWriteProxy = async (request, path, body) => {
     const destination = new URL(path, listener.url);
     destination.search = new URL(request.url).search;
@@ -181,6 +238,7 @@ export function startLugasSpike(store: WorkspaceStore) {
       }
     },
     proxyStandupMemberWrite,
+    proxyReminderMeetWrite,
     shutdown: () => listener.lugasLifecycle.shutdown(),
   };
 }
