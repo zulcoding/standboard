@@ -99,6 +99,7 @@ interface StandupLiveViewProps {
 }
 
 const VOICES = ['Zephyr', 'Kore', 'Puck', 'Charon', 'Fenrir'] as const;
+const INPUT_AUDIO_STOPPED = 'Microphone audio stopped. Try starting the session again.';
 const INTERVIEW_LANGUAGES: ReadonlyArray<{ id: InterviewLanguage; label: string }> = [
   { id: 'id', label: 'Bahasa Indonesia' },
   { id: 'en', label: 'English' },
@@ -258,7 +259,11 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
     }
     interviewStreamRef.current = null;
     try {
-      void interviewAudioCtxRef.current?.close().catch(() => {});
+      const context = interviewAudioCtxRef.current;
+      if (context) {
+        context.onstatechange = null;
+        void context.close().catch(() => {});
+      }
     } catch {
       // ignore
     }
@@ -281,7 +286,11 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
     }
     transcribeStreamRef.current = null;
     try {
-      void transcribeAudioCtxRef.current?.close().catch(() => {});
+      const context = transcribeAudioCtxRef.current;
+      if (context) {
+        context.onstatechange = null;
+        void context.close().catch(() => {});
+      }
     } catch {
       // ignore
     }
@@ -346,6 +355,12 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
     stopLiveTranscription();
     const generation = ++interviewGeneration.current;
     const isCurrent = () => sessionMounted.current && interviewGeneration.current === generation;
+    const fail = (message: string) => {
+      if (!isCurrent()) return;
+      setInterviewError(message);
+      cleanupInterviewResources();
+      setInterviewStatus('error');
+    };
     setInterviewError(null);
     setInterviewStatus('connecting');
     setInterviewTurns([]);
@@ -391,16 +406,24 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
       interviewWsRef.current = socket;
 
       let hadServerError = false;
+      let receivedReady = false;
+
+      inputCtx.onstatechange = () => {
+        if (interviewActiveRef.current && inputCtx.state !== 'running') {
+          fail(INPUT_AUDIO_STOPPED);
+        }
+      };
 
       processor.onaudioprocess = (ev) => {
-        if (!interviewActiveRef.current || socket.ws.readyState !== WebSocket.OPEN) {
+        if (!isCurrent() || !interviewActiveRef.current || inputCtx.state !== 'running' ||
+            socket.ws.readyState !== WebSocket.OPEN) {
           return;
         }
         const base64 = float32ToBase64Pcm16(ev.inputBuffer.getChannelData(0));
         socket.send({ audio: base64 });
       };
 
-      socket.subscribe((event) => {
+      socket.subscribe(async (event) => {
         if (!isCurrent() || interviewWsRef.current !== socket) return;
         try {
           const data = (
@@ -413,6 +436,16 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
           };
           if (!data || typeof data !== 'object') return;
           if (data.type === 'ready') {
+            if (receivedReady) return;
+            receivedReady = true;
+            try {
+              if (inputCtx.state !== 'running') await resumeAudioContext(inputCtx);
+              if (!isCurrent() || interviewWsRef.current !== socket) return;
+              if (inputCtx.state !== 'running') throw new Error(INPUT_AUDIO_STOPPED);
+            } catch (err) {
+              fail(err instanceof Error ? err.message : INPUT_AUDIO_STOPPED);
+              return;
+            }
             interviewActiveRef.current = true;
             setInterviewStatus('live');
             // Prompt AI interviewer to greet and begin once Gemini Live setup completes
@@ -488,14 +521,11 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
         }
       });
     } catch (err) {
-      if (!isCurrent()) return;
-      setInterviewError(
+      fail(
         err instanceof Error
           ? err.message
           : 'Microphone access is required for AI voice interviews.'
       );
-      cleanupInterviewResources();
-      setInterviewStatus('error');
     }
   };
 
@@ -517,6 +547,12 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
     stopVoiceInterview();
     const generation = ++transcriptionGeneration.current;
     const isCurrent = () => sessionMounted.current && transcriptionGeneration.current === generation;
+    const fail = (message: string) => {
+      if (!isCurrent()) return;
+      setTranscribeError(message);
+      cleanupTranscribeResources();
+      setTranscribeStatus('error');
+    };
     setTranscribeError(null);
     setTranscribeStatus('connecting');
     setInterimTranscript('');
@@ -550,16 +586,24 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
       transcribeWsRef.current = socket;
 
       let hadServerError = false;
+      let receivedReady = false;
+
+      inputCtx.onstatechange = () => {
+        if (transcribeActiveRef.current && inputCtx.state !== 'running') {
+          fail(INPUT_AUDIO_STOPPED);
+        }
+      };
 
       processor.onaudioprocess = (ev) => {
-        if (!transcribeActiveRef.current || socket.ws.readyState !== WebSocket.OPEN) {
+        if (!isCurrent() || !transcribeActiveRef.current || inputCtx.state !== 'running' ||
+            socket.ws.readyState !== WebSocket.OPEN) {
           return;
         }
         const base64 = float32ToBase64Pcm16(ev.inputBuffer.getChannelData(0));
         socket.send({ audio: base64 });
       };
 
-      socket.subscribe((event) => {
+      socket.subscribe(async (event) => {
         if (!isCurrent() || transcribeWsRef.current !== socket) return;
         try {
           const data = (
@@ -571,6 +615,16 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
           };
           if (!data || typeof data !== 'object') return;
           if (data.type === 'ready') {
+            if (receivedReady) return;
+            receivedReady = true;
+            try {
+              if (inputCtx.state !== 'running') await resumeAudioContext(inputCtx);
+              if (!isCurrent() || transcribeWsRef.current !== socket) return;
+              if (inputCtx.state !== 'running') throw new Error(INPUT_AUDIO_STOPPED);
+            } catch (err) {
+              fail(err instanceof Error ? err.message : INPUT_AUDIO_STOPPED);
+              return;
+            }
             transcribeActiveRef.current = true;
             setTranscribeStatus('listening');
           } else if (data.type === 'interim') {
@@ -626,14 +680,11 @@ export const StandupLiveView: React.FC<StandupLiveViewProps> = ({
         }
       });
     } catch (err) {
-      if (!isCurrent()) return;
-      setTranscribeError(
+      fail(
         err instanceof Error
           ? err.message
           : 'Microphone access is required for live dictation.'
       );
-      cleanupTranscribeResources();
-      setTranscribeStatus('error');
     }
   };
 
