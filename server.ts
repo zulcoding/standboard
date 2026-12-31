@@ -28,6 +28,7 @@ async function startServer() {
     proxyWorkspaceRead: lugas?.proxyWorkspaceRead,
     proxyTaskWrite: lugas?.proxyTaskWrite,
     proxyStandupMemberWrite: lugas?.proxyStandupMemberWrite,
+    proxyReminderMeetWrite: lugas?.proxyReminderMeetWrite,
   });
 
   let stopVite: (() => Promise<void>) | undefined;
