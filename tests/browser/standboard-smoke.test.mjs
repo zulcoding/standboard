@@ -6,7 +6,9 @@ import { test } from 'node:test';
 
 const { chromium } = createRequire(process.env.PLAYWRIGHT_ENTRY)('playwright');
 const origin = new URL(process.env.STANDBOARD_TEST_URL ?? 'http://127.0.0.1:4173');
+const expectedClient = process.env.STANDBOARD_EXPECT_CLIENT ?? 'eden';
 assert.ok(['127.0.0.1', 'localhost'].includes(origin.hostname), 'Smoke tests mutate synthetic data; only loopback is allowed.');
+assert.ok(['eden', 'lugas'].includes(expectedClient), 'Expected client must be eden or lugas.');
 
 async function usePage(run, viewport = { width: 1440, height: 1000 }) {
   const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_EXECUTABLE });
@@ -38,6 +40,26 @@ const start = async p => {
   await p.goto(origin.href);
   await title(p, 'Daily Standup').waitFor();
 };
+
+test('selected client keeps same-origin cookies without inventing authorization', async () => usePage(async p => {
+  await p.addInitScript(() => {
+    const originalFetch = window.fetch.bind(window);
+    window.fetch = (input, init) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (new URL(url, location.href).pathname === '/api/workspace') {
+        window.__standboardTestClient = init?.headers instanceof Headers ? 'lugas' : 'eden';
+      }
+      return originalFetch(input, init);
+    };
+  });
+  await p.context().addCookies([{ name: 'standboard_synthetic', value: 'fixture', url: origin.origin }]);
+  const request = p.waitForRequest(r => r.url().endsWith('/api/workspace') && r.method() === 'GET');
+  await start(p);
+  const headers = await (await request).allHeaders();
+  assert.match(headers.cookie ?? '', /(?:^|;\s*)standboard_synthetic=fixture(?:;|$)/);
+  assert.equal(headers.authorization, undefined);
+  assert.equal(await p.evaluate(() => window.__standboardTestClient), expectedClient);
+}));
 
 test('check-in persists after reload and reports export nonempty CSV', async () => usePage(async p => {
   await start(p);

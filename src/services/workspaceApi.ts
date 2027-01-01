@@ -1,5 +1,8 @@
 import { treaty } from '@elysia/eden';
+import type { AppContract } from 'lugas';
+import { ClientDecodeError, createClient, type ClientConfig } from 'lugas/client';
 import type { App } from '../server/app';
+import type { createLugasSpikeApp } from '../server/lugasSpike';
 import type {
   DivisionId,
   LiveDraftActivity,
@@ -89,7 +92,7 @@ function unwrapEden<T>(result: EdenResultLike): T {
   return result.data as T;
 }
 
-export const workspaceApi = {
+export const createStandBoardEdenWorkspaceApi = (edenClient = createStandBoardEdenClient()) => ({
   fetchWorkspace: async () =>
     unwrapEden<WorkspaceState>(await edenClient.api.workspace.get()),
 
@@ -281,7 +284,109 @@ export const workspaceApi = {
     unwrapEden<{ transcript: string; model: string }>(
       await edenClient.api.ai.transcribe.post({ audioBase64, mimeType })
     ),
+});
+
+type WorkspaceApi = ReturnType<typeof createStandBoardEdenWorkspaceApi>;
+type WorkspaceContract = AppContract<ReturnType<typeof createLugasSpikeApp>>;
+type LugasResult = {
+  ok: boolean;
+  status: number;
+  data?: unknown;
+  error?: unknown;
+  response: Response;
 };
+export function createStandBoardLugasClient(
+  baseUrl?: string,
+  config?: Omit<ClientConfig, 'baseUrl'>,
+) {
+  const origin = baseUrl ?? (typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000');
+  return createClient<WorkspaceContract>({
+    ...config,
+    baseUrl: origin,
+    fetch: (async (input, init) => {
+      try {
+        return await (config?.fetch ?? globalThis.fetch)(input, init);
+      } catch (error) {
+        return unwrapEden<never>({ data: null, error: { status: 503, value: error }, status: 503 });
+      }
+    }) as typeof fetch,
+  });
+}
+
+function parseEdenText(value: string): unknown {
+  if (value.trim() && !Number.isNaN(Number(value))) return Number(value);
+  if (value === 'true') return true;
+  if (value === 'false') return false;
+  if ((value.startsWith('{') && value.endsWith('}')) || (value.startsWith('[') && value.endsWith(']'))) {
+    try {
+      return JSON.parse(value);
+    } catch {
+      return value;
+    }
+  }
+  return value;
+}
+
+async function edenCompatibleBody(response: Response, parsed: unknown): Promise<unknown> {
+  const contentType = response.headers.get('content-type')?.split(';')[0];
+  if (contentType === 'application/json' || contentType === 'application/problem+json') {
+    return response.body === null ? JSON.parse(await response.clone().text()) : parsed;
+  }
+  if (contentType === 'application/octet-stream') return response.clone().arrayBuffer();
+  if (contentType === 'multipart/form-data') {
+    const form = await response.clone().formData();
+    const values: Record<string, FormDataEntryValue> = {};
+    form.forEach((value, key) => { values[key] = value; });
+    return values;
+  }
+  return parseEdenText(await response.clone().text());
+}
+
+async function unwrapLugas<Result>(promise: Promise<LugasResult>): Promise<Result> {
+  let result: LugasResult;
+  try {
+    result = await promise;
+  } catch (error) {
+    if (!(error instanceof ClientDecodeError)) throw error;
+    const contentType = error.response.headers.get('content-type')?.split(';')[0];
+    if (contentType === 'application/json' || contentType === 'application/problem+json') throw error.cause;
+    result = { ok: error.response.ok, status: error.status, response: error.response };
+  }
+  const body = await edenCompatibleBody(result.response, result.ok ? result.data : result.error);
+  return unwrapEden<Result>({
+    data: result.ok ? body : null,
+    error: result.ok ? null : { status: result.status, value: body },
+    status: result.status,
+  });
+}
+
+export function createStandBoardLugasWorkspaceApi(client = createStandBoardLugasClient()): WorkspaceApi {
+  return {
+    fetchWorkspace: () => unwrapLugas(client.get('/api/workspace')),
+    saveStandup: (payload) => unwrapLugas(client.post('/api/standups', { body: payload })),
+    carryOverTask: (taskId, date) => unwrapLugas(client.post('/api/standups/carry-over', { body: { taskId, date } })),
+    createTask: (payload) => unwrapLugas(client.post('/api/tasks', { body: payload })),
+    updateTask: (id, payload) => unwrapLugas(client.patch('/api/tasks/:id', { params: { id }, body: payload })),
+    deleteTask: (id) => unwrapLugas(client.delete('/api/tasks/:id', { params: { id } })),
+    addMember: (payload) => unwrapLugas(client.post('/api/members', { body: payload })),
+    saveReminderConfig: (divisionId, payload) => unwrapLugas(client.put('/api/reminders/:divisionId', { params: { divisionId }, body: payload })),
+    sendReminderNow: (divisionId, payload) => unwrapLugas(client.post('/api/reminders/:divisionId/send', { params: { divisionId }, body: payload })),
+    saveMeetSpace: (payload) => unwrapLugas(client.post('/api/meet-spaces', { body: payload })),
+    createLiveSession: (payload) => unwrapLugas(client.post('/api/live/sessions', { body: payload })),
+    postLiveMessage: (payload) => unwrapLugas(client.post('/api/live/messages', { body: payload })),
+    addLiveDraft: (payload) => unwrapLugas(client.post('/api/live/drafts', { body: payload })),
+    updateLiveDraft: (id, payload) => unwrapLugas(client.patch('/api/live/drafts/:id', { params: { id }, body: payload })),
+    publishLiveDrafts: (divisionId, date, sessionId) => unwrapLugas(client.post('/api/live/publish', { body: { divisionId, date, sessionId } })),
+    sendChat: (payload) => unwrapLugas(client.post('/api/ai/chat', { body: payload })),
+    runVelocityAnalysis: (divisionId, date) => unwrapLugas(client.post('/api/ai/velocity-analysis', { body: { divisionId, date } })),
+    extractStandupDrafts: (divisionId, transcript, sessionId) => unwrapLugas(client.post('/api/ai/extract-standup', { body: { divisionId, transcript, sessionId } })),
+    transcribeAudioFile: (audioBase64, mimeType) => unwrapLugas(client.post('/api/ai/transcribe', { body: { audioBase64, mimeType } })),
+  };
+}
+
+export const workspaceApi: WorkspaceApi = import.meta.env.VITE_STANDBOARD_LUGAS_CLIENT === '1'
+  ? createStandBoardLugasWorkspaceApi()
+  : createStandBoardEdenWorkspaceApi(edenClient);
 
 export function connectLiveInterviewSocket(query: {
   memberName: string;
