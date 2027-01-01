@@ -30,7 +30,11 @@ jobs:
       - name: Verify Gemini smoke harness with a mock provider
         run: npx --yes bun@1.4.5 tests/qa/gemini-live-smoke.ts
       - name: Build
-        run: npx --yes bun@1.4.5 run build
+        shell: bash
+        run: |
+          set -euo pipefail
+          env -u VITE_STANDBOARD_LUGAS_CLIENT npx --yes bun@1.4.5 run build
+          if grep -q 'LUGAS_CLIENT_010' dist/assets/*.js; then exit 1; fi
       - name: Test core flows in Chrome (synthetic workspace)
         shell: bash
         run: |
@@ -48,7 +52,7 @@ jobs:
             sleep 1
           done
           curl --fail --silent --show-error http://127.0.0.1:4174/api/health | grep -q '"ok":true' || { cat "$RUNNER_TEMP/standboard-e2e.log"; exit 1; }
-          STANDBOARD_TEST_URL=http://127.0.0.1:4174 node --test --test-concurrency=1 tests/browser/standboard-smoke.test.mjs
+          STANDBOARD_EXPECT_CLIENT=eden STANDBOARD_TEST_URL=http://127.0.0.1:4174 node --test --test-concurrency=1 tests/browser/standboard-smoke.test.mjs
       - name: Run Lighthouse on the local production build
         continue-on-error: true
         shell: bash
@@ -88,3 +92,22 @@ jobs:
           path: lighthouse-reports/
           if-no-files-found: ignore
           retention-days: 7
+      - name: Build and test opt-in Lugas client and server in Chrome
+        shell: bash
+        run: |
+          set -euo pipefail
+          VITE_STANDBOARD_LUGAS_CLIENT=1 npx --yes bun@1.4.5 run build
+          grep -q 'LUGAS_CLIENT_010' dist/assets/*.js
+          export PLAYWRIGHT_ENTRY="$RUNNER_TEMP/standboard-playwright/package.json"
+          export CHROME_EXECUTABLE="$(command -v google-chrome || command -v chromium)"
+          fixture="$(mktemp -d)"
+          cp -a dist "$fixture/dist"
+          (cd "$fixture"; unset GEMINI_API_KEY GOOGLE_API_KEY; NODE_ENV=production STANDBOARD_LUGAS_SPIKE=1 PORT=4175 exec npx --yes bun@1.4.5 "$GITHUB_WORKSPACE/server.ts") >"$RUNNER_TEMP/standboard-lugas-e2e.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in $(seq 1 40); do
+            if curl --fail --silent http://127.0.0.1:4175/api/health | grep -q '"ok":true'; then break; fi
+            sleep 1
+          done
+          curl --fail --silent --show-error http://127.0.0.1:4175/api/health | grep -q '"ok":true' || { cat "$RUNNER_TEMP/standboard-lugas-e2e.log"; exit 1; }
+          STANDBOARD_EXPECT_CLIENT=lugas STANDBOARD_TEST_URL=http://127.0.0.1:4175 node --test --test-concurrency=1 tests/browser/standboard-smoke.test.mjs

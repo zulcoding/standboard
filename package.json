@@ -13,7 +13,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "bun test src/utils/standupLogic.test.ts src/utils/liveTranscriptReducer.test.ts src/utils/liveAudio.test.ts src/server/app.test.ts src/server/geminiService.wire.test.ts src/server/lugasSpike.test.ts src/server/lugasTasks.test.ts src/server/lugasStandupsMembers.test.ts src/server/lugasRemindersMeet.test.ts src/server/lugasLiveRoom.test.ts src/server/lugasAi.test.ts src/server/lugasHealthLive.test.ts && node --test tests/qa/synthetic-speech.test.mjs tests/qa/synthetic-transcript-match.test.mjs tests/qa/copilot-transcript-judge.test.mjs"
+    "test": "bun test src/utils/standupLogic.test.ts src/utils/liveTranscriptReducer.test.ts src/utils/liveAudio.test.ts src/services/workspaceApi.test.ts src/server/app.test.ts src/server/geminiService.wire.test.ts src/server/lugasSpike.test.ts src/server/lugasTasks.test.ts src/server/lugasStandupsMembers.test.ts src/server/lugasRemindersMeet.test.ts src/server/lugasLiveRoom.test.ts src/server/lugasAi.test.ts src/server/lugasHealthLive.test.ts && node --test tests/qa/synthetic-speech.test.mjs tests/qa/synthetic-transcript-match.test.mjs tests/qa/copilot-transcript-judge.test.mjs"
   },
   "dependencies": {
     "@elysia/eden": "2.0.0-rc.1",
@@ -26,7 +26,7 @@
     "elysia": "2.0.0-rc.7",
     "firebase": "^13.4.0",
     "jose": "^6.2.19",
-    "lugas": "github:ther12k/lugas#7b26fe12cd08f9e7f640761666425ac2afe6af68",
+    "lugas": "github:ther12k/lugas#f03d5551ccec7e4b2cc60a4a0bdaa8c7357dde8f",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
     "react": "^19.0.1",
